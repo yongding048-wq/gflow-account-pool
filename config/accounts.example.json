@@ -1,0 +1,37 @@
+{
+  "accounts": [
+    {
+      "name": "slot-image-01",
+      "profile": "flow_img_01",
+      "lanes": ["image_direct"],
+      "proxy": "",
+      "max_credits_per_task": 20,
+      "initial_credits": 1200,
+      "upload_consented": false,
+      "agent_centric_allowed": false,
+      "notes": "专跑 Nano Banana 2.1 无头直连生图与白牌洗标，不耗视频积分"
+    },
+    {
+      "name": "slot-video-01",
+      "profile": "flow_vid_01",
+      "lanes": ["image_direct", "video_gen"],
+      "proxy": "http://127.0.0.1:17890",
+      "max_credits_per_task": 100,
+      "initial_credits": 15000,
+      "upload_consented": false,
+      "agent_centric_allowed": false,
+      "notes": "高额度订阅号：承接文生视频 / 参考图生视频 (Veo / Omni 1.2 Flash)"
+    },
+    {
+      "name": "slot-edit-vip",
+      "profile": "flow_edit_vip",
+      "lanes": ["video_gen", "video_edit_vip"],
+      "proxy": "http://127.0.0.1:17891",
+      "max_credits_per_task": 150,
+      "initial_credits": 24000,
+      "upload_consented": true,
+      "agent_centric_allowed": true,
+      "notes": "已完成一次性视频/图片上传授权，专接 1:1 视频局部换款编辑任务"
+    }
+  ]
+}

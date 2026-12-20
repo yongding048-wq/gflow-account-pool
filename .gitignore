@@ -1,0 +1,36 @@
+# Python & 环境
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# 本地数据与运行日志
+*.db
+*.db-shm
+*.db-wal
+*.log
+work/
+tmp/
+outputs/
+
+# 本地真实账号与隐私配置（严禁提交到开源仓库）
+.env
+.env.*
+!.env.example
+config/accounts.local.json
+config/*.local.*
+*.pem
+*.key
+cookies*
+profiles/
+profile_*/
+
+# 编辑器与系统文件
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

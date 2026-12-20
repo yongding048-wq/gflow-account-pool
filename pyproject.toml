@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gflow-account-pool"
+version = "0.1.0"
+description = "Multi-account Google Flow MCP router with lane isolation, circuit-breaker failover, and built-in FFmpeg auto-editing tools for AI Agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "yongding048-wq" }]
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn>=0.32.0",
+  "pydantic>=2.9.0",
+  "mcp>=2.0.0",
+  "httpx>=0.27.0",
+  "imageio-ffmpeg>=0.5.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+]
+
+[project.scripts]
+gflow-pool = "gflow_pool.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["gflow_pool*"]
