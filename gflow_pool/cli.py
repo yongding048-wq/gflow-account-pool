@@ -101,7 +101,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "serve":
-        app = create_web_app(config_path=cfg_path, db_path=args.db)
+        app = create_web_app(
+            config_path=cfg_path,
+            db_path=args.db,
+            bind_host=args.host,
+            bind_port=args.port,
+        )
         uvicorn.run(app, host=args.host, port=args.port)
         return 0
 

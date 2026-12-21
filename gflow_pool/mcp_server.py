@@ -188,7 +188,12 @@ def create_mcp_app(
             )
         except Exception as exc:
             raise type(exc)(redact_secrets(str(exc))) from None
-        return {"ok": True, "output_path": out, "orientation": orientation}
+        return {
+            "ok": True,
+            "output_path": out,
+            "output_path_redacted": redact_secrets(out),
+            "orientation": orientation,
+        }
 
     @mcp.tool()
     def agent_assemble_video(
@@ -209,7 +214,12 @@ def create_mcp_app(
             )
         except Exception as exc:
             raise type(exc)(redact_secrets(str(exc))) from None
-        return {"ok": True, "output_path": out, "clips_merged": len(clip_paths)}
+        return {
+            "ok": True,
+            "output_path": out,
+            "output_path_redacted": redact_secrets(out),
+            "clips_merged": len(clip_paths),
+        }
 
     return mcp
 

@@ -128,7 +128,7 @@ gflow-pool serve --config config/accounts.local.json --port 8780
   - Web 看板、HTTP API（`/api/pool/status`、`/api/slots/{slot_name}/reset`）与 MCP 工具（`pool_status`、`pool_reset_slot`）均会自动对代理账密做掩码处理（仅显示 `scheme://***:***@host:port`，含 `?`/`#` 密码与裸代理同样脱敏），并将落盘报错、`prompt`、`output_files` 与历史记录清洗掉 `Cookie`、`__Secure-1PSID`、`access_token`/`refresh_token`、`Bearer` Token、真实邮箱及本地用户名路径。
   - SQLite 中的代理字段使用同目录 `.pool_local.key` 密封加密存储（防止拷贝 `pool_state.db` 暴露明文口令），仅在拉起隔离的 `gflow-cli` 子进程环境变量时还原注入，直连槽位会显式清除残留 `GFLOW_CLI_BROWSER_PROXY`。
   - `gflow-pool doctor` 默认对本机路径脱敏展示，仅显式传 `--show-raw-paths` 才输出原始路径。
-- **接口写保护与同源防 CSRF**：`POST` 管理接口默认执行同源 `Origin` / `Referer` / `Host` 校验，并支持通过环境变量 `GFLOW_POOL_API_TOKEN` 开启写接口与 `/mcp` 端点的 Bearer Token 鉴权。
+- **接口写保护与多团队局域网安全**：`POST` 管理接口与 `/mcp` 端点默认仅允许回环地址并执行同源 `Origin` / `Referer` / `Host` 防 CSRF 校验，支持通过 `GFLOW_POOL_API_TOKEN` 开启 Bearer Token 鉴权；当使用 `gflow-pool serve --host 0.0.0.0` 开放多团队局域网联机时，支持自动局域网访问并可通过 `GFLOW_POOL_ALLOWED_HOSTS` 锁定允许的域名/IP。
 - **开源提交前防泄露自检（零外部依赖，支持暂存区与 UTF-16 扫描）**：
   ```bash
   # 手动扫描当前 Git 已跟踪文件与暂存区（--staged 仅检查暂存索引内容）

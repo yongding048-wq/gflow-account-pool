@@ -335,14 +335,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     function maskProxyDisplay(proxy) {
       const raw = String(proxy || '').trim();
       if (!raw) return '直连';
-      if (raw.includes('://')) {
-        return raw.replace(
-          /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/:?#,;"'<>@=]+(?::[^\s,;"'<>]+)?)@/,
-          '$1***:***@'
-        );
+      const schemeIdx = raw.indexOf('://');
+      if (schemeIdx !== -1) {
+        const schemePrefix = raw.slice(0, schemeIdx + 3);
+        const rest = raw.slice(schemeIdx + 3);
+        const atIdx = rest.lastIndexOf('@');
+        if (atIdx !== -1 && atIdx < rest.length - 1) {
+          return `${schemePrefix}***:***@${rest.slice(atIdx + 1)}`;
+        }
+        return raw;
       }
       return raw.replace(
-        /^([A-Za-z0-9._%+\-]+):([^\s@,;\"'<>]+)@([A-Za-z0-9.\-\[\]:]+(?::\d{1,5})?)$/,
+        /^([A-Za-z0-9._%+\-]+):([^\s@;\"'<>]+)@([A-Za-z0-9.\-\[\]:]+(?::\d{1,5})?)$/,
         '***:***@$3'
       );
     }

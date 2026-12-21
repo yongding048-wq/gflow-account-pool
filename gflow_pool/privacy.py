@@ -19,12 +19,12 @@ SAFE_EMAIL_DOMAINS = frozenset(
     }
 )
 
-# 含账密 URL：不允许凭据段跨越空白、逗号、分号、引号与尖括号，从而支持密码中含 ? / # / @ 等字符且不跨逗号误伤
+# 含账密 URL：允许凭据段内含 ? / # / / / = / 常见逗号，仅在疑似 ",key=value" 参数分隔前断开以防跨逗号误伤
 _URL_USERINFO_RE = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/:?#,;\"'<>@=]+(?::[^\s,;\r\n\"'<>]+)?)@([A-Za-z0-9.\-\[\]:]+)"
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/:?#,;\"'<>@=]+(?::(?:[^\s,;\r\n\"'<>]|,(?![A-Za-z_][A-Za-z0-9_]*=))+)?)@([A-Za-z0-9.\-\[\]:]+)"
 )
 _BARE_PROXY_CRED_RE = re.compile(
-    r"^([A-Za-z0-9._%+\-]+):([^\s@,;\"'<>]+)@([A-Za-z0-9.\-]+(?::\d{2,5})?|\[[0-9A-Fa-f:]+\](?::\d{2,5})?)$"
+    r"^([A-Za-z0-9._%+\-]+):([^\s@;\"'<>]+)@([A-Za-z0-9.\-]+(?::\d{2,5})?|\[[0-9A-Fa-f:]+\](?::\d{2,5})?)$"
 )
 _TEXT_BARE_PROXY_RE = re.compile(
     r"(?<![A-Za-z0-9._%+\-*/:])([A-Za-z0-9._%+\-]+):(?!//)([^\s/@,;\"'<>]+)@([A-Za-z0-9.\-]+:\d{2,5}|\[[0-9A-Fa-f:]+\]:\d{2,5})(?=$|[\s,;\"'<>)/])"
@@ -150,17 +150,27 @@ class SecretFinding:
     detail: str
 
 
-def _is_false_positive_url_cred(userinfo: str) -> bool:
-    """区分真正的 ``user:pass`` 凭据与无账密 URL 的 ``host:port/path?k=email`` 结构。"""
+def _is_false_positive_url_cred(userinfo: str, host_after_at: str = "") -> bool:
+    """仅识别长文本中的 ``https://host:port/path?key=email_local`` 回调结构，绝不放行真实代理密码。"""
     if ":" not in userinfo:
         return False
+    # 指向带端口的代理节点（如 @10.20.30.40:8080）不可能是邮箱域名
+    if ":" in host_after_at and not host_after_at.startswith("["):
+        return False
+    if host_after_at.startswith("[") and "]:" in host_after_at:
+        return False
+
     user_part, pass_part = userinfo.split(":", 1)
-    if re.match(r"^\d+(?:[/?#].*)$", pass_part):
-        if "." in user_part or user_part.lower() == "localhost" or "=" in pass_part:
-            return True
-    if "/" in pass_part and "=" in pass_part:
-        return True
-    return False
+    looks_like_host = (
+        user_part.lower() == "localhost"
+        or bool(re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", user_part))
+        or bool(re.match(r"^[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+$", user_part))
+    )
+    if not looks_like_host:
+        return False
+
+    # 必须同时符合 "数字端口 + 路径/查询 + key=local" 的回调特征，例如 8080/callback?email=alice 或 3000?to=alice
+    return bool(re.match(r"^\d{1,5}(?:/[^\s?]*)?\?(?:[^=\s]+=&?)*[A-Za-z0-9._\-]+=[A-Za-z0-9._%+\-]+$", pass_part))
 
 
 def _is_placeholder_value(val: str) -> bool:
@@ -186,7 +196,7 @@ def _is_placeholder_value(val: str) -> bool:
 
 
 def mask_proxy_url(proxy: str | None) -> str:
-    """对含账密的代理 URL（支持密码内含 ``?/#/@``）掩码为 ``scheme://***:***@host:port``，无账密原样保留。"""
+    """对配置代理 URL（含密码内含 ``?/#/=/,/@``）无条件掩码为 ``scheme://***:***@host:port``，无账密原样保留。"""
     if proxy is None:
         return ""
     raw = str(proxy).strip()
@@ -196,8 +206,8 @@ def mask_proxy_url(proxy: str | None) -> str:
     if "://" in raw:
         scheme_part, rest = raw.split("://", 1)
         if "@" in rest:
-            userinfo, host_and_tail = rest.rsplit("@", 1)
-            if not _is_false_positive_url_cred(userinfo):
+            _, host_and_tail = rest.rsplit("@", 1)
+            if host_and_tail:
                 return f"{scheme_part}://***:***@{host_and_tail}"
         return raw
 
@@ -220,7 +230,7 @@ def _redact_email_match(match: re.Match[str]) -> str:
 
 def _redact_url_match(match: re.Match[str]) -> str:
     scheme_prefix, userinfo, host_part = match.group(1), match.group(2), match.group(3)
-    if userinfo in {"***:***", "***"} or _is_false_positive_url_cred(userinfo):
+    if userinfo in {"***:***", "***"} or _is_false_positive_url_cred(userinfo, host_part):
         return match.group(0)
     return f"{scheme_prefix}***:***@{host_part}"
 
@@ -368,10 +378,10 @@ def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
     findings: list[SecretFinding] = []
     for lineno, line in enumerate(content.splitlines(), start=1):
         for m in _URL_USERINFO_RE.finditer(line):
-            userinfo = m.group(2)
+            userinfo, host_part = m.group(2), m.group(3)
             if userinfo in {"***:***", "***"} or ("<" in userinfo and ">" in userinfo):
                 continue
-            if _is_false_positive_url_cred(userinfo):
+            if _is_false_positive_url_cred(userinfo, host_part):
                 continue
             findings.append(
                 SecretFinding(
@@ -548,7 +558,7 @@ def scan_repo_secrets(
     """扫描 Git 已跟踪文件与暂存区（优先读取 Git 暂存索引对象 ``git show :<rel>`` 防工作区回改绕过）。"""
     root = Path(repo_root).resolve()
     has_git = (root / ".git").exists()
-    staged_list = _git_null_list(root, ["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"]) if has_git else []
+    staged_list = _git_null_list(root, ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]) if has_git else []
     staged_set = set(staged_list)
     findings: list[SecretFinding] = []
     scanned = 0

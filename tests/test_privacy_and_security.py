@@ -64,16 +64,27 @@ def test_mask_proxy_url_special_chars_bare_and_env_isolation(monkeypatch):
     assert mask_proxy_url("http://127.0.0.1:17890") == "http://127.0.0.1:17890"
     assert mask_proxy_url("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
 
-    # 密码内含 ? / # / @ 的代理 URL 必须完整掩码
+    # 密码内含 ? / # / / / = / , / .? 的代理 URL 必须完整掩码（严禁应用回调豁免）
     q_proxy = "http://" + "u1:p?ss123" + "@10.20.30.40:8080"
     assert mask_proxy_url(q_proxy) == "http://***:***@10.20.30.40:8080"
+
+    slash_eq_proxy = "http://" + "u1:p/ss=123" + "@10.20.30.40:8080"
+    assert mask_proxy_url(slash_eq_proxy) == "http://***:***@10.20.30.40:8080"
+
+    dot_q_proxy = "http://" + "alice.user:123?abc" + "@10.20.30.40:8080"
+    assert mask_proxy_url(dot_q_proxy) == "http://***:***@10.20.30.40:8080"
+
+    comma_proxy = "http://" + "u1:p,ss" + "@10.20.30.40:8080"
+    assert mask_proxy_url(comma_proxy) == "http://***:***@10.20.30.40:8080"
 
     hash_slash_proxy = "socks5://" + "u1:p#s/w" + "@10.20.30.40:1080"
     assert mask_proxy_url(hash_slash_proxy) == "socks5://***:***@10.20.30.40:1080"
 
-    # 裸代理口令 user:pass@host:port
+    # 裸代理口令 user:pass@host:port（含逗号密码）
     bare_proxy = "proxy_user" + ":" + "MySecret99" + "@10.20.30.40:1080"
     assert mask_proxy_url(bare_proxy) == "***:***@10.20.30.40:1080"
+    bare_comma_proxy = "u1" + ":" + "p,ss" + "@10.20.30.40:1080"
+    assert mask_proxy_url(bare_comma_proxy) == "***:***@10.20.30.40:1080"
 
     raw_user_only = "https://" + "onlyuser" + "@proxy.example.net:8443/relay"
     assert mask_proxy_url(raw_user_only) == "https://***:***@proxy.example.net:8443/relay"
@@ -126,17 +137,36 @@ def test_redact_secrets_edge_cases_cookies_json_tokens_and_emails():
     assert "~/Library" in cleaned
     assert redact_secrets(cleaned) == cleaned
 
-    # 1. ? 密码代理 + 无空格逗号后真实邮箱绝不误伤也不漏脱敏
+    # 1. ? / /= / .? / , 密码代理 + 无空格逗号后真实邮箱绝不误伤也不漏脱敏
     q_line = "http://" + "u1:p?ss123" + "@10.20.30.40:8080"
     assert redact_secrets(q_line) == "http://***:***@10.20.30.40:8080"
+
+    slash_eq_line = "http://" + "u1:p/ss=123" + "@10.20.30.40:8080"
+    assert redact_secrets(slash_eq_line) == "http://***:***@10.20.30.40:8080"
+
+    dot_q_line = "http://" + "alice.user:123?abc" + "@10.20.30.40:8080"
+    assert redact_secrets(dot_q_line) == "http://***:***@10.20.30.40:8080"
+
+    comma_pw_line = "http://" + "u1:p,ss" + "@10.20.30.40:8080"
+    assert redact_secrets(comma_pw_line) == "http://***:***@10.20.30.40:8080"
 
     comma_line = "proxy=http://127.0.0.1:8080,owner=" + "alice.real" + "@" + "gmail." + "com"
     comma_redacted = redact_secrets(comma_line)
     assert comma_redacted == "proxy=http://127.0.0.1:8080,owner=[REDACTED_EMAIL]"
 
-    # 正常 URL 带 query 参数中的邮箱只脱敏邮箱不毁掉主机端口
+    # 正常 URL 带 query 参数中的邮箱只脱敏邮箱不毁掉主机端口（安全示例域名完整保留）
+    cb_safe = "https://127.0.0.1:8080/callback?email=alice@example.com"
+    assert redact_secrets(cb_safe) == cb_safe
+    assert scan_text_content("cb.txt", cb_safe) == []
+
     cb_url = "https://127.0.0.1:8080/callback?email=" + "alice.real" + "@" + "gmail." + "com"
     assert redact_secrets(cb_url) == "https://127.0.0.1:8080/callback?email=[REDACTED_EMAIL]"
+    cb_findings = scan_text_content("cb_real.txt", cb_url)
+    assert [f.rule for f in cb_findings] == ["real_email"]
+
+    for leaky_url in (slash_eq_line, dot_q_line, comma_pw_line):
+        f_rules = {f.rule for f in scan_text_content("u.txt", leaky_url)}
+        assert "proxy_credentials" in f_rules
 
     # 2. 裸代理口令全链路脱敏
     bare_line = "connect via " + "proxy_user:MySecret99" + "@10.20.30.40:1080 failed"
@@ -435,7 +465,23 @@ def test_api_csrf_bearer_auth_mcp_mount_and_redaction(tmp_path: Path, monkeypatc
         )
         assert ok_auth.status_code == 200
 
-    # 5. 验证 MCP 工具直接返回脱敏数据
+        # 5. 404 detail 必须脱敏
+        bad_slot_path = "notfound-" + ("alice.real" + "@" + "gmail." + "com")
+        r_404 = client.post(
+            f"/api/slots/{bad_slot_path}/reset",
+            headers={"Authorization": "Bear" + "er " + api_tok},
+        )
+        assert r_404.status_code == 404
+        assert "alice.real" not in r_404.json()["detail"]
+
+    # 6. 验证默认 127.0.0.1 绑定严禁外部非白名单 Host 访问（403/421）
+    monkeypatch.delenv("GFLOW_POOL_API_TOKEN", raising=False)
+    app_default_lan = create_web_app(db_path=tmp_path / "pool.db", store=store, router=router)
+    with TestClient(app_default_lan, base_url="http://192.168.1.88:8780") as lan_blocked:
+        assert lan_blocked.post("/api/slots/vip-1/reset").status_code == 403
+        assert lan_blocked.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "initialize"}).status_code in (403, 421)
+
+    # 7. 验证 MCP 工具直接返回脱敏数据（包含 output_path_redacted）
     mcp = create_mcp_app(store=store, router=router)
 
     async def _call_mcp():
@@ -450,6 +496,91 @@ def test_api_csrf_bearer_auth_mcp_mount_and_redaction(tmp_path: Path, monkeypatc
     assert "p@ssSecret99" not in st_text
     assert "socks5://***:***@10.20.30.40:1080" in rst_text
     assert "p@ssSecret99" not in rst_text
+
+
+def test_lan_bind_and_allowed_hosts_for_web_and_mcp(tmp_path: Path, monkeypatch):
+    store = PoolStore(tmp_path / "pool_lan.db")
+    store.sync_accounts([AccountConfig(name="lan-1", profile="p_lan", lanes=[LaneType.VIDEO_GEN], initial_credits=1000)])
+
+    class DummyEx:
+        def run_image(self, *a, **kw): return RunResult(files=[])
+        def run_video(self, *a, **kw): return RunResult(files=[])
+        def run_video_edit(self, *a, **kw): return RunResult(files=[])
+        def probe_credits(self, slot): return 1000
+
+    router = PoolRouter(store, DummyEx())
+
+    # 1. bind_host="0.0.0.0" 多团队局域网联机时，局域网 IP 同源访问写接口与 /mcp 必须畅通（不报 403/421）
+    app_lan = create_web_app(db_path=tmp_path / "pool_lan.db", store=store, router=router, bind_host="0.0.0.0", bind_port=8780)
+    with TestClient(app_lan, base_url="http://192.168.1.88:8780") as lan_client:
+        assert lan_client.get("/").status_code == 200
+        assert lan_client.post(
+            "/api/slots/lan-1/reset",
+            headers={"Origin": "http://192.168.1.88:8780"},
+        ).status_code == 200
+        mcp_ok = lan_client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "lan", "version": "1.0"}},
+            },
+            headers={"Accept": "application/json, text/event-stream", "Origin": "http://192.168.1.88:8780"},
+        )
+        assert mcp_ok.status_code == 200
+        assert "gflow-account-pool" in mcp_ok.text
+
+        # 局域网通配监听下，跨站 Origin 访问写接口和 /mcp 仍必须返回 403
+        assert lan_client.post("/api/slots/lan-1/reset", headers={"Origin": "https://evil.example.com"}).status_code == 403
+        assert lan_client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 11, "method": "initialize"},
+            headers={"Accept": "application/json, text/event-stream", "Origin": "https://evil.example.com"},
+        ).status_code == 403
+
+    # 2. 配置 GFLOW_POOL_ALLOWED_HOSTS 时精确白名单放行与拦截
+    monkeypatch.setenv("GFLOW_POOL_ALLOWED_HOSTS", "team-hub.lan")
+    app_allow_1 = create_web_app(db_path=tmp_path / "pool_lan.db", store=store, router=router, bind_host="0.0.0.0", bind_port=8780)
+    with TestClient(app_allow_1, base_url="http://team-hub.lan:8780") as hub_client:
+        assert hub_client.post("/api/slots/lan-1/reset", headers={"Origin": "http://team-hub.lan:8780"}).status_code == 200
+        assert hub_client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "hub", "version": "1.0"}},
+            },
+            headers={"Accept": "application/json, text/event-stream", "Origin": "http://team-hub.lan:8780"},
+        ).status_code == 200
+    app_allow_2 = create_web_app(db_path=tmp_path / "pool_lan.db", store=store, router=router, bind_host="0.0.0.0", bind_port=8780)
+    with TestClient(app_allow_2, base_url="http://192.168.1.99:8780") as unauth_client:
+        assert unauth_client.post("/api/slots/lan-1/reset").status_code == 403
+        assert unauth_client.post("/mcp", json={"jsonrpc": "2.0", "id": 13, "method": "initialize"}).status_code in (403, 421)
+
+    # 3. 验证剪辑工具 MCP 返回 output_path_redacted 脱敏字段
+    monkeypatch.delenv("GFLOW_POOL_ALLOWED_HOSTS", raising=False)
+    fake_home_out = "C:\\" + "Users\\" + "AlicePrivate\\out.mp4"
+    monkeypatch.setattr("gflow_pool.mcp_server.compose_split_compare", lambda **kw: fake_home_out)
+    monkeypatch.setattr("gflow_pool.mcp_server.assemble_clips", lambda **kw: fake_home_out)
+
+    async def _call_editors():
+        r1 = await app_allow_2.state.pool_mcp.call_tool(
+            "agent_compose_split_compare",
+            {"left_video": "a.mp4", "right_video": "b.mp4", "output_path": fake_home_out},
+        )
+        r2 = await app_allow_2.state.pool_mcp.call_tool(
+            "agent_assemble_video",
+            {"clip_paths": ["a.mp4"], "output_path": fake_home_out},
+        )
+        return r1, r2
+
+    r1, r2 = anyio.run(_call_editors)
+    for res_obj in (r1, r2):
+        txt = json.dumps(res_obj.model_dump(), ensure_ascii=False)
+        assert "output_path_redacted" in txt
+        assert "~\\\\out.mp4" in txt or "~\\out.mp4" in txt
 
 
 def test_gflow_runner_redacts_tail_and_logs_probe_error(monkeypatch, caplog):
@@ -653,6 +784,69 @@ def test_check_secrets_staged_bypass_defense_and_cli_doctor(tmp_path: Path, monk
     assert cli_main(["doctor", "--show-raw-paths", "--config", str(repo / "config" / "accounts.example.json")]) == 0
     out_raw = json.loads(capsys.readouterr().out)
     assert out_raw["gflow_bin"] == raw_home_bin
+
+
+def test_check_secrets_git_mv_rename_staged(tmp_path: Path):
+    repo = tmp_path / "rename_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "tester"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
+
+    # 先提交一个多行干净文件（保证重命名并追加1行秘密后仍触发 Git R 重命名状态而非 D+A）
+    clean_lines = "\n".join(f"line {i}: safe documentation content" for i in range(1, 15)) + "\n"
+    orig_file = repo / "notes_before.txt"
+    orig_file.write_text(clean_lines, encoding="utf-8")
+    subprocess.run(["git", "add", "notes_before.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init clean file"], cwd=repo, check=True, capture_output=True)
+
+    renamed_file = repo / "notes_after.txt"
+    subprocess.run(["git", "mv", "notes_before.txt", "notes_after.txt"], cwd=repo, check=True)
+    renamed_file.write_text(
+        clean_lines + "proxy=http://" + "u1:p/ss=123" + "@10.20.30.40:8080\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "notes_after.txt"], cwd=repo, check=True)
+
+    name_status = subprocess.run(
+        ["git", "diff", "--cached", "--name-status"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert name_status.startswith("R"), f"期望 Git 识别为 R 重命名状态，实际: {name_status}"
+
+    script_path = Path(__file__).resolve().parent.parent / "scripts" / "check_secrets.py"
+    staged_catch = subprocess.run(
+        [sys.executable, str(script_path), "--root", str(repo), "--staged"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert staged_catch.returncode == 1
+    assert "proxy_credentials" in staged_catch.stderr
+
+    # 再挂上真实 pre-commit hook 验证 git commit 拦截重命名泄露
+    demo_hook = repo / ".git" / "hooks" / "pre-commit"
+    demo_hook.write_text(
+        f"#!/bin/sh\nexec \"{Path(sys.executable).as_posix()}\" \"{script_path.as_posix()}\" --root \"{repo.as_posix()}\" --staged\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    if os.name != "nt":
+        os.chmod(demo_hook, 0o755)
+    blocked_commit = subprocess.run(
+        ["git", "commit", "-m", "try commit renamed leak"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert blocked_commit.returncode != 0
+    assert "proxy_credentials" in (blocked_commit.stderr + blocked_commit.stdout)
 
 
 def test_gitignore_blocks_sensitive_artifacts():

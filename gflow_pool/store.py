@@ -84,20 +84,36 @@ class PoolStore:
             key = secrets.token_bytes(32)
             tmp_key = self.key_path.with_name(f".pool_local.{os.getpid()}.{secrets.token_hex(4)}.tmp")
             try:
-                if os.name != "nt":
-                    fd = os.open(str(tmp_key), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "wb") as fh:
-                        fh.write(key)
-                else:
-                    tmp_key.write_bytes(key)
-                if not self.key_path.exists():
-                    os.replace(str(tmp_key), str(self.key_path))
-                else:
-                    return self.key_path.read_bytes()[:32]
+                fd = os.open(str(tmp_key), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(key)
+                try:
+                    # 硬链接原子占位：仅当目标不存在时成功，绝不覆盖并发进程刚创建的密钥
+                    os.link(str(tmp_key), str(self.key_path))
+                    return key
+                except FileExistsError:
+                    pass
+                except OSError:
+                    # 不支持硬链接的文件系统回退到 O_CREAT | O_EXCL 排他创建
+                    try:
+                        kfd = os.open(str(self.key_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        with os.fdopen(kfd, "wb") as kfh:
+                            kfh.write(key)
+                        return key
+                    except FileExistsError:
+                        pass
             finally:
                 if tmp_key.exists():
                     tmp_key.unlink(missing_ok=True)
-            return key
+
+            # 并发进程抢先创建了密钥，等待极短落盘窗口后读取
+            for _ in range(20):
+                if self.key_path.exists():
+                    raw = self.key_path.read_bytes()
+                    if len(raw) >= 32:
+                        return raw[:32]
+                time.sleep(0.01)
+            raise RuntimeError(f"并发创建本地加密密钥失败: {self.key_path.name}")
 
     def _seal_proxy(self, raw_proxy: str) -> str:
         """将明文代理配置密封后落库，防止 SQLite 数据库文件被拷贝直读泄露代理账密。"""
