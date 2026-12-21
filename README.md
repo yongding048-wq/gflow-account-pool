@@ -123,7 +123,18 @@ gflow-pool serve --config config/accounts.local.json --port 8780
 
 ## 安全与合规边界说明
 
-- **严禁提交真实账号数据**：`config/accounts.local.json`、`pool_state.db` 与 `.env` 均默认在 `.gitignore` 中忽略；请勿将个人 Cookie、邮箱或代理密码提交进仓库。
+- **严禁提交真实账号数据**：`config/accounts.local.json`、`config/*.json`（白名单仅保留 `config/accounts.example.json`）、`*.db*`、`*.sqlite*`、`*.log*`、Chrome profile 目录及 `*storage_state*.json` / `*cookies*` 均已默认在 `.gitignore` 中严格拦截；请勿将个人 Cookie、邮箱或代理密码提交进仓库。
+- **全链路凭证脱敏**：Web 看板、HTTP API（`/api/pool/status`、`/api/slots/{slot_name}/reset`）与 MCP 工具（`pool_status`、`pool_reset_slot`）均会自动对代理账密做掩码处理（仅显示 `scheme://***:***@host:port`），并将落盘的报错与历史记录清洗掉 `Cookie` / `Authorization` / `Bearer` Token / 本地用户名路径，仅在拉起隔离的 `gflow-cli` 子进程环境变量时注入真实代理。
+- **开源提交前防泄露自检（零外部依赖）**：
+  ```bash
+  # 手动扫描当前 Git 已跟踪文件与暂存区
+  python scripts/check_secrets.py
+  # 或通过 CLI 子命令运行
+  gflow-pool check-secrets
+
+  # 可选：接入 .pre-commit-config.yaml 在每次 git commit 前自动拦截泄露
+  pip install pre-commit && pre-commit install
+  ```
 - **尊重平台人机校验**：本工具在遭遇账号失效、验证码或一次性版权声明弹窗（`exit 46`）时会**显式停止对应槽位并提示人类确认**，不绕过安全验证或人机校验。
 - **消费端合理使用边界**：本项目适合个人及小团队提升多账号排队效率与容灾稳定性，请遵守 Google Flow 相关服务条款，勿用于高并发滥用。
 

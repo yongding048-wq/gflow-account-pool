@@ -25,4 +25,17 @@ gflow-pool doctor
 gflow-pool serve --config config/accounts.local.json --port 8780
 ```
 
+## Privacy & Secret Leak Protection
+
+- **Strict `.gitignore` Guardrails**: `config/*.json` (except `config/accounts.example.json`), `*.local.json`, `*.db*`, `*.sqlite*`, `*.log*`, Chrome profile directories (`chrome_profile*/`, `user_data/`), `*storage_state*.json`, `*cookies*`, and local media captures are excluded from version control.
+- **Full-Chain Redaction**: Proxy credentials are automatically masked (`scheme://***:***@host:port`) across `SlotState.to_public_dict()`, Web UI, HTTP APIs, and MCP tools (`pool_status`, `pool_reset_slot`), and only passed to the isolated `gflow-cli` subprocess environment. Error messages, SQLite task logs, and `attempt_history` automatically strip `Bearer` tokens, `Cookie`/`Authorization` headers, real emails, and local user home paths.
+- **Pre-Commit & Zero-Dependency Secret Scan**:
+  ```bash
+  python scripts/check_secrets.py
+  # or via CLI:
+  gflow-pool check-secrets
+  # optional pre-commit hook (.pre-commit-config.yaml):
+  pip install pre-commit && pre-commit install
+  ```
+
 See [README.md](README.md) for MCP `stdio` configuration JSON and safety disclaimers.

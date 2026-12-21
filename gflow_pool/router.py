@@ -14,6 +14,7 @@ from .gflow_runner import (
     SlotRateLimitError,
 )
 from .models import LaneType, SlotState, TaskRecord
+from .privacy import redact_secrets
 from .store import PoolStore
 
 
@@ -99,29 +100,30 @@ class PoolRouter:
 
             except BudgetRejectedError as exc:
                 self.store.release_idle(slot.name)
+                safe_err = redact_secrets(str(exc))
                 rec.status = "failed"
-                rec.error = str(exc)
+                rec.error = safe_err
                 rec.finished_at = time.time()
                 self.store.save_task(rec)
-                raise
+                raise BudgetRejectedError(safe_err) from exc
 
             except SlotAuthError as exc:
-                last_err = str(exc)
+                last_err = redact_secrets(str(exc))
                 self.store.mark_needs_auth(slot.name, last_err)
                 rec.meta["attempt_history"][-1]["result"] = f"needs_auth: {last_err[:120]}"
 
             except SlotRateLimitError as exc:
-                last_err = str(exc)
+                last_err = redact_secrets(str(exc))
                 self.store.mark_cooldown(slot.name, self.cooldown_sec, last_err)
                 rec.meta["attempt_history"][-1]["result"] = f"cooldown: {last_err[:120]}"
 
             except Exception as exc:
-                last_err = str(exc)
+                last_err = redact_secrets(str(exc))
                 self.store.mark_cooldown(slot.name, min(60.0, self.cooldown_sec), last_err)
                 rec.meta["attempt_history"][-1]["result"] = f"error: {last_err[:120]}"
 
         rec.status = "failed"
-        rec.error = f"连续换号重试 {self.max_failover_attempts} 次均失败: {last_err}"
+        rec.error = redact_secrets(f"连续换号重试 {self.max_failover_attempts} 次均失败: {last_err}")
         rec.finished_at = time.time()
         self.store.save_task(rec)
         raise RuntimeError(rec.error)

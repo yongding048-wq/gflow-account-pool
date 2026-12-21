@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import uvicorn
@@ -12,6 +13,7 @@ from .api import create_web_app
 from .editor_tools import resolve_ffmpeg
 from .gflow_runner import resolve_gflow_bin
 from .mcp_server import build_default_runtime, create_mcp_app
+from .privacy import scan_repo_secrets
 
 
 def resolve_config_path(explicit: str | None) -> Path:
@@ -46,7 +48,23 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("doctor", help="检查本机 gflow CLI 与 ffmpeg 自动剪辑二进制就绪状态")
     p_doc.add_argument("--config", default=None)
 
+    p_sec = sub.add_parser("check-secrets", help="扫描仓库已跟踪文件与暂存区是否存在登录态/账号/路径泄露")
+    p_sec.add_argument("--root", default=".", help="待检查仓库根目录")
+    p_sec.add_argument("files", nargs="*", help="可选：仅检查指定文件列表")
+
     args = parser.parse_args(argv)
+    if args.cmd == "check-secrets":
+        explicit = args.files if args.files else None
+        scanned, findings = scan_repo_secrets(repo_root=args.root, explicit_files=explicit)
+        if findings:
+            for item in findings:
+                loc = f"{item.path}:{item.line}" if item.line else item.path
+                print(f"[BLOCKED] {loc} [{item.rule}] {item.detail}", file=sys.stderr)
+            print(f"隐私自检拦截：已扫描 {scanned} 项，发现 {len(findings)} 处疑似敏感信息！", file=sys.stderr)
+            return 1
+        print(f"隐私自检通过：已扫描 {scanned} 项，未发现账号/Cookie/代理口令或本机路径泄露。")
+        return 0
+
     cfg_path = resolve_config_path(args.config)
 
     if args.cmd == "doctor":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -11,6 +12,15 @@ from pathlib import Path
 from typing import Protocol
 
 from .models import SlotState
+from .privacy import redact_secrets
+
+logger = logging.getLogger(__name__)
+
+
+def _tail(text: str, limit: int = 350) -> str:
+    """先全量脱敏再截取尾部报错片段，避免截断半截凭证漏出。"""
+    cleaned = redact_secrets(text)
+    return cleaned[-limit:] if len(cleaned) > limit else cleaned
 
 
 class SlotAuthError(RuntimeError):
@@ -99,6 +109,7 @@ class SubprocessGflowExecutor:
     def __init__(self, gflow_bin: str | None = None, timeout_sec: int = 600):
         self.gflow_bin = resolve_gflow_bin(gflow_bin)
         self.timeout_sec = timeout_sec
+        self.last_probe_error: str | None = None
 
     @staticmethod
     def _build_env(slot: SlotState) -> dict[str, str]:
@@ -114,39 +125,56 @@ class SubprocessGflowExecutor:
 
     def _exec(self, slot: SlotState, args: list[str]) -> dict:
         cmd = [self.gflow_bin, *args]
-        proc = subprocess.run(
-            cmd,
-            env=self._build_env(slot),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout_sec,
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=self._build_env(slot),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_sec,
+            )
+        except subprocess.TimeoutExpired as exc:
+            out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            tail = _tail(f"{out_s}\n{err_s}".strip(), 300)
+            raise SlotRateLimitError(
+                redact_secrets(f"账号 [{slot.name}] gflow CLI 执行超时 ({self.timeout_sec}s): {tail}")
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(redact_secrets(f"调用 gflow CLI 失败: {exc}")) from exc
+
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
         combined = f"{stdout}\n{stderr}".strip()
 
         if proc.returncode == 45:
-            raise BudgetRejectedError(f"报价超出预算上限 (exit 45，未扣费): {combined[-300:]}")
+            raise BudgetRejectedError(redact_secrets(f"报价超出预算上限 (exit 45，未扣费): {_tail(combined, 300)}"))
 
         if proc.returncode in (38, 46):
-            raise SlotAuthError(f"账号 [{slot.name}] 需人工交互授权/登录校验 (exit {proc.returncode}): {combined[-350:]}")
+            raise SlotAuthError(
+                redact_secrets(f"账号 [{slot.name}] 需人工交互授权/登录校验 (exit {proc.returncode}): {_tail(combined, 350)}")
+            )
 
         if proc.returncode != 0:
             low = combined.lower()
+            tail = _tail(combined, 350)
             if any(k in low for k in ("sign in", "login", "auth", "expired", "consent", "no profile")):
-                raise SlotAuthError(f"账号 [{slot.name}] 登录态失效: {combined[-350:]}")
+                raise SlotAuthError(redact_secrets(f"账号 [{slot.name}] 登录态失效: {tail}"))
             if any(k in low for k in ("429", "rate limit", "throttle", "captcha", "unusual activity", "profilelocked", "timeout")):
-                raise SlotRateLimitError(f"账号 [{slot.name}] 触发限流/锁/风控: {combined[-350:]}")
+                raise SlotRateLimitError(redact_secrets(f"账号 [{slot.name}] 触发限流/锁/风控: {tail}"))
             if proc.returncode == 11 and "agent_centric_composer" in low:
-                raise SlotRateLimitError(f"账号 [{slot.name}] 未开启 agentic 开关 (exit 11): {combined[-350:]}")
-            raise SlotRateLimitError(f"账号 [{slot.name}] 调用失败 (exit {proc.returncode}): {combined[-350:]}")
+                raise SlotRateLimitError(redact_secrets(f"账号 [{slot.name}] 未开启 agentic 开关 (exit 11): {tail}"))
+            raise SlotRateLimitError(redact_secrets(f"账号 [{slot.name}] 调用失败 (exit {proc.returncode}): {tail}"))
 
         j_start = stdout.find("{")
         if j_start < 0:
-            raise RuntimeError(f"gflow 返回非 JSON 输出: {combined[-300:]}")
-        return json.loads(stdout[j_start:])
+            raise RuntimeError(redact_secrets(f"gflow 返回非 JSON 输出: {_tail(combined, 300)}"))
+        try:
+            return json.loads(stdout[j_start:])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(redact_secrets(f"gflow 返回非法 JSON ({exc.msg}): {_tail(stdout, 300)}")) from exc
 
     @staticmethod
     def _extract_files(data: dict) -> list[str]:
@@ -286,10 +314,16 @@ class SubprocessGflowExecutor:
         )
 
     def probe_credits(self, slot: SlotState) -> int | None:
+        self.last_probe_error = None
         try:
             data = self._exec(slot, ["credits", "user", "--profile", slot.profile, "--json"])
             if data.get("credits") is not None:
                 return int(data["credits"])
-        except Exception:
+            self.last_probe_error = redact_secrets(f"账号 [{slot.name}] 未返回 credits 字段")
+            logger.warning("%s", self.last_probe_error)
             return None
-        return None
+        except Exception as exc:
+            safe_err = redact_secrets(str(exc))
+            self.last_probe_error = safe_err
+            logger.warning("探测账号 [%s] 剩余积分失败: %s", slot.name, safe_err)
+            return None

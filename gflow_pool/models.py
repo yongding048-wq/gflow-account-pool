@@ -6,6 +6,8 @@ from enum import Enum
 from typing import Any
 from pydantic import BaseModel, Field
 
+from .privacy import mask_proxy_url, redact_secrets, sanitize_meta
+
 
 class LaneType(str, Enum):
     """三类隔离调度链路，避免普通号误抢高配任务或撞锁。"""
@@ -57,6 +59,20 @@ class SlotState(BaseModel):
     last_used_at: float = 0.0
     notes: str = ""
 
+    def masked(self) -> "SlotState":
+        """返回对代理账密、报错与备注脱敏后的安全槽位快照，严禁对外暴露明文代理口令。"""
+        return self.model_copy(
+            update={
+                "proxy": mask_proxy_url(self.proxy),
+                "last_error": redact_secrets(self.last_error) if self.last_error else None,
+                "notes": redact_secrets(self.notes) if self.notes else "",
+            }
+        )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """导出供 Web UI、HTTP API 与 MCP Tool 展示的脱敏字典。"""
+        return self.masked().model_dump()
+
 
 class TaskRecord(BaseModel):
     """调度任务与自动化剪辑追踪记录。"""
@@ -73,3 +89,16 @@ class TaskRecord(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
     created_at: float
     finished_at: float | None = None
+
+    def sanitized(self) -> "TaskRecord":
+        """返回经过异常信息与元信息（含 attempt_history）脱敏后的安全任务副本。"""
+        return self.model_copy(
+            update={
+                "error": redact_secrets(self.error) if self.error else None,
+                "meta": sanitize_meta(self.meta),
+            }
+        )
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """导出供外部展示的脱敏任务字典。"""
+        return self.sanitized().model_dump()

@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
+import tempfile
+import uuid
 from pathlib import Path
+
+from .privacy import redact_secrets
+
+logger = logging.getLogger(__name__)
 
 
 def resolve_ffmpeg() -> str:
@@ -22,8 +29,8 @@ def resolve_ffmpeg() -> str:
         exe = imageio_ffmpeg.get_ffmpeg_exe()
         if exe and Path(exe).exists():
             return exe
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("imageio_ffmpeg 探测失败: %s", redact_secrets(str(exc)))
     raise FileNotFoundError("未找到 ffmpeg 可执行文件，请安装 ffmpeg 或设置 FFMPEG_PATH 环境变量。")
 
 
@@ -32,7 +39,7 @@ def _run_ffmpeg(args: list[str]) -> None:
     cmd = [ff, "-y", *args]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg 执行失败:\n{' '.join(cmd)}\n{res.stderr[-800:]}")
+        raise RuntimeError(redact_secrets(f"FFmpeg 执行失败:\n{' '.join(cmd)}\n{res.stderr[-800:]}"))
 
 
 def compose_split_compare(
@@ -78,23 +85,31 @@ def compose_split_compare(
         f"[b1][rv]overlay={rx}:{top_y}:shortest=1,format=yuv420p[outv]"
     )
 
-    _run_ffmpeg(
-        [
-            *in_args,
-            "-filter_complex",
-            fc,
-            "-map",
-            "[outv]",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "medium",
-            "-crf",
-            "18",
-            str(out),
-        ]
-    )
+    tmp_out = out.parent / f".tmp_split_{out.stem}_{uuid.uuid4().hex[:8]}{out.suffix or '.mp4'}"
+    try:
+        _run_ffmpeg(
+            [
+                *in_args,
+                "-filter_complex",
+                fc,
+                "-map",
+                "[outv]",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "medium",
+                "-crf",
+                "18",
+                str(tmp_out),
+            ]
+        )
+        if not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"分屏对比临时输出缺失或为空: {tmp_out.name}")
+        os.replace(str(tmp_out), str(out))
+    finally:
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
     return str(out)
 
 
@@ -115,44 +130,53 @@ def assemble_clips(
             raise FileNotFoundError(f"待拼接片段不存在: {p}")
 
     out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dir = out.parent / f".tmp_asm_{out.stem}"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    norm_files: list[Path] = []
-    for idx, src in enumerate(resolved):
-        np = tmp_dir / f"seg_{idx:03d}.mp4"
-        _run_ffmpeg(
-            [
-                "-i",
-                str(src),
-                "-vf",
-                f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0a0d14,setsar=1,format=yuv420p",
-                "-an",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "medium",
-                "-crf",
-                "18",
-                str(np),
-            ]
-        )
-        norm_files.append(np)
-
-    concat_txt = tmp_dir / "concat.txt"
-    concat_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in norm_files), encoding="utf-8")
-
-    args = ["-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+    ap: Path | None = None
     if audio_path:
         ap = Path(audio_path)
         if not ap.exists():
             raise FileNotFoundError(f"音轨文件不存在: {ap}")
-        args.extend(["-i", str(ap), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest"])
-    else:
-        args.extend(["-c", "copy"])
-    args.extend(["-movflags", "+faststart", str(out)])
-    _run_ffmpeg(args)
 
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp_asm_{out.stem}_", dir=str(out.parent)))
+
+    try:
+        norm_files: list[Path] = []
+        for idx, src in enumerate(resolved):
+            np = tmp_dir / f"seg_{idx:03d}.mp4"
+            _run_ffmpeg(
+                [
+                    "-i",
+                    str(src),
+                    "-vf",
+                    f"fps={fps},scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=0x0a0d14,setsar=1,format=yuv420p",
+                    "-an",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "medium",
+                    "-crf",
+                    "18",
+                    str(np),
+                ]
+            )
+            norm_files.append(np)
+
+        concat_txt = tmp_dir / "concat.txt"
+        concat_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in norm_files), encoding="utf-8")
+
+        tmp_out = tmp_dir / f"merged{out.suffix or '.mp4'}"
+        args = ["-f", "concat", "-safe", "0", "-i", str(concat_txt)]
+        if ap is not None:
+            args.extend(["-i", str(ap), "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest"])
+        else:
+            args.extend(["-c", "copy"])
+        args.extend(["-movflags", "+faststart", str(tmp_out)])
+        _run_ffmpeg(args)
+
+        if not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"合并成片临时输出缺失或为空: {tmp_out.name}")
+        os.replace(str(tmp_out), str(out))
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
     return str(out)

@@ -330,11 +330,46 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <div class="toast" id="toast"></div>
 
   <script>
+    const SAFE_STATUS = new Set(['ready', 'busy', 'cooldown', 'needs_auth']);
+
+    function escapeHtml(val) {
+      return String(val ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function maskProxyDisplay(proxy) {
+      const raw = String(proxy || '').trim();
+      if (!raw) return '直连';
+      return raw.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/?#"']+)@/g, '$1***:***@');
+    }
+
+    function safeStatusClass(status) {
+      const norm = String(status || '').toLowerCase();
+      return SAFE_STATUS.has(norm) ? norm : 'needs_auth';
+    }
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function buildMonoRow(label, value) {
+      const row = el('div', 'mono-row');
+      row.append(el('span', '', label), el('span', '', value));
+      return row;
+    }
+
     function showToast(msg) {
-      const el = document.getElementById('toast');
-      el.textContent = msg;
-      el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 2800);
+      const node = document.getElementById('toast');
+      node.textContent = String(msg ?? '');
+      node.style.display = 'block';
+      setTimeout(() => { node.style.display = 'none'; }, 2800);
     }
 
     async function refreshState() {
@@ -355,39 +390,84 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       document.getElementById('mcp-json').textContent = JSON.stringify(cfg, null, 2);
 
       const grid = document.getElementById('slots-grid');
-      grid.innerHTML = data.slots.map(s => `
-        <div class="slot-box">
-          <div class="slot-top">
-            <span class="slot-name">${s.name}</span>
-            <span class="badge ${s.status}">${s.status.toUpperCase()}</span>
-          </div>
-          <div class="lanes-row">
-            ${s.lanes.map(l => `<span class="lane-tag">${l}</span>`).join('')}
-          </div>
-          <div class="mono-row"><span>Profile</span><span>${s.profile}</span></div>
-          <div class="mono-row"><span>剩余积分</span><span>${(s.credits_remaining || 0).toLocaleString()}</span></div>
-          <div class="mono-row"><span>成功 / 失败</span><span>${s.total_succeeded} / ${s.total_failed}</span></div>
-          <div class="mono-row"><span>代理</span><span>${s.proxy || '直连'}</span></div>
-          ${s.last_error ? `<div class="err-box">${s.last_error}</div>` : ''}
-          ${s.status !== 'ready' ? `<button onclick="resetSlot('${s.name}')">人工确认后恢复接单</button>` : ''}
-        </div>
-      `).join('');
+      const slotNodes = (data.slots || []).map(s => {
+        const box = el('div', 'slot-box');
+
+        const top = el('div', 'slot-top');
+        top.append(
+          el('span', 'slot-name', s.name),
+          el('span', `badge ${safeStatusClass(s.status)}`, String(s.status || '').toUpperCase())
+        );
+        box.append(top);
+
+        const lanesRow = el('div', 'lanes-row');
+        (s.lanes || []).forEach(l => lanesRow.append(el('span', 'lane-tag', l)));
+        box.append(lanesRow);
+
+        box.append(
+          buildMonoRow('Profile', s.profile),
+          buildMonoRow('剩余积分', (s.credits_remaining || 0).toLocaleString()),
+          buildMonoRow('成功 / 失败', `${s.total_succeeded} / ${s.total_failed}`),
+          buildMonoRow('代理', maskProxyDisplay(s.proxy))
+        );
+
+        if (s.last_error) {
+          box.append(el('div', 'err-box', s.last_error));
+        }
+
+        if (s.status !== 'ready') {
+          const btn = el('button', '', '人工确认后恢复接单');
+          btn.type = 'button';
+          btn.addEventListener('click', () => resetSlot(s.name));
+          box.append(btn);
+        }
+        return box;
+      });
+      grid.replaceChildren(...slotNodes);
 
       const tbody = document.getElementById('tasks-body');
-      tbody.innerHTML = (data.recent_tasks || []).map(t => {
-        const hist = (t.meta && t.meta.attempt_history) ? t.meta.attempt_history.map(h => `${h.slot}${h.result ? ' ('+h.result+')' : ''}`).join(' → ') : '-';
-        return `
-          <tr>
-            <td style="font-family:var(--mono)">${t.task_id}</td>
-            <td><span class="lane-tag">${t.lane}</span></td>
-            <td>${t.action}</td>
-            <td style="font-family:var(--mono)">${t.slot_name || '-'}</td>
-            <td>${t.attempts}</td>
-            <td><span class="badge ${t.status === 'succeeded' ? 'ready' : 'needs_auth'}">${t.status}</span></td>
-            <td style="font-size:12px;color:#475569">${hist}</td>
-          </tr>
-        `;
-      }).join('') || '<tr><td colspan="7" style="color:#64748b">暂无调度记录，点击右上角模拟熔断转移或用 AI Agent 发起 MCP 调用。</td></tr>';
+      const tasks = data.recent_tasks || [];
+      if (!tasks.length) {
+        const tr = document.createElement('tr');
+        const td = el('td', '', '暂无调度记录，点击右上角模拟熔断转移或用 AI Agent 发起 MCP 调用。');
+        td.colSpan = 7;
+        td.style.color = '#64748b';
+        tr.append(td);
+        tbody.replaceChildren(tr);
+        return;
+      }
+
+      const taskRows = tasks.map(t => {
+        const hist = (t.meta && t.meta.attempt_history)
+          ? t.meta.attempt_history.map(h => `${h.slot}${h.result ? ' (' + h.result + ')' : ''}`).join(' → ')
+          : '-';
+
+        const tr = document.createElement('tr');
+
+        const tdId = el('td', '', t.task_id);
+        tdId.style.fontFamily = 'var(--mono)';
+
+        const tdLane = document.createElement('td');
+        tdLane.append(el('span', 'lane-tag', t.lane));
+
+        const tdAction = el('td', '', t.action);
+
+        const tdSlot = el('td', '', t.slot_name || '-');
+        tdSlot.style.fontFamily = 'var(--mono)';
+
+        const tdAttempts = el('td', '', String(t.attempts ?? 0));
+
+        const tdStatus = document.createElement('td');
+        tdStatus.append(el('span', `badge ${t.status === 'succeeded' ? 'ready' : 'needs_auth'}`, t.status));
+
+        const tdHist = el('td', '', hist);
+        tdHist.style.fontSize = '12px';
+        tdHist.style.color = '#475569';
+
+        tr.append(tdId, tdLane, tdAction, tdSlot, tdAttempts, tdStatus, tdHist);
+        return tr;
+      });
+      tbody.replaceChildren(...taskRows);
     }
 
     async function resetSlot(name) {

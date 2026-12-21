@@ -8,26 +8,62 @@ dist/
 build/
 .pytest_cache/
 
-# 本地数据与运行日志
+# 本地数据、数据库与运行日志（含常见大小写变体）
 *.db
-*.db-shm
-*.db-wal
+*.db*
+*.DB*
+*.sqlite
+*.sqlite*
+*.sqlite3*
+*.SQLITE*
 *.log
+*.log*
+logs/
 work/
 tmp/
 outputs/
+.tmp_asm_*/
+.tmp_split_*
 
-# 本地真实账号与隐私配置（严禁提交到开源仓库）
+# 本地媒体素材与截图产物（防测试成品或浏览器截屏误入开源库）
+*.png
+*.PNG
+*.jpg
+*.JPG
+*.jpeg
+*.JPEG
+*.webp
+*.WEBP
+*.mp4
+*.MP4
+*.mov
+*.MOV
+*.webm
+*.WEBM
+screenshots/
+
+# 本地真实账号、浏览器持久化态与隐私配置（严禁提交到开源仓库）
 .env
 .env.*
 !.env.example
-config/accounts.local.json
-config/*.local.*
+**/accounts.local.*
+**/*.local.json
+config/*.json
+!config/accounts.example.json
 *.pem
 *.key
+*.p12
+*.pfx
+*storage_state*.json
+auth*.json
+session*.json
+*cookies*
 cookies*
 profiles/
 profile_*/
+chrome_profile*/
+chrome-data/
+user_data/
 
 # 编辑器与系统文件
 .DS_Store

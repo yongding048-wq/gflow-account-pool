@@ -42,8 +42,8 @@ def create_web_app(
 
     @app.get("/api/pool/status")
     def get_status():
-        slots = [s.model_dump() for s in store.list_slots()]
-        tasks = [t.model_dump() for t in store.list_tasks(limit=25)]
+        slots = [s.to_public_dict() for s in store.list_slots()]
+        tasks = [t.to_public_dict() for t in store.list_tasks(limit=25)]
         return {
             "total_slots": len(slots),
             "ready_slots": sum(1 for s in slots if s["status"] == "ready"),
@@ -78,7 +78,7 @@ def create_web_app(
         )
         if not updated:
             raise HTTPException(status_code=404, detail=f"未找到账号槽位: {slot_name}")
-        return {"ok": True, "slot": updated.model_dump()}
+        return {"ok": True, "slot": updated.to_public_dict()}
 
     @app.post("/api/pool/simulate-failover")
     def simulate_failover():
@@ -112,7 +112,7 @@ def create_web_app(
         return {
             "ok": True,
             "message": f"已将 [{first.name}] 熔断冷却，任务毫秒自动切换至 [{second.name}] 成功出片！",
-            "task": rec.model_dump(),
+            "task": rec.to_public_dict(),
         }
 
     app.state.pool_mcp = mcp

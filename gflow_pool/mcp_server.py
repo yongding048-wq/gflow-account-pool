@@ -39,8 +39,8 @@ def create_mcp_app(
     @mcp.tool()
     def pool_status() -> dict[str, Any]:
         """查看所有 Google Flow 账号槽位的链路分工、在线健康态、冷却时间、剩余积分与近期任务。"""
-        slots = [s.model_dump() for s in store.list_slots()]
-        tasks = [t.model_dump() for t in store.list_tasks(limit=15)]
+        slots = [s.to_public_dict() for s in store.list_slots()]
+        tasks = [t.to_public_dict() for t in store.list_tasks(limit=15)]
         ready_count = sum(1 for s in slots if s["status"] == "ready")
         return {
             "backend": "Google Flow (Nano Banana / Omni 1.2 Flash / Veo via gflow-cli)",
@@ -78,7 +78,7 @@ def create_mcp_app(
                 out_dir=out_dir,
             ),
         )
-        return rec.model_dump()
+        return rec.to_public_dict()
 
     @mcp.tool()
     def pool_generate_video(
@@ -119,7 +119,7 @@ def create_mcp_app(
                 out_dir=out_dir,
             ),
         )
-        return rec.model_dump()
+        return rec.to_public_dict()
 
     @mcp.tool()
     def pool_edit_video(
@@ -154,7 +154,7 @@ def create_mcp_app(
                 out_file=out_file,
             ),
         )
-        return rec.model_dump()
+        return rec.to_public_dict()
 
     @mcp.tool()
     def pool_reset_slot(
@@ -166,7 +166,7 @@ def create_mcp_app(
         slot = store.reset_slot(slot_name, new_credits=new_credits, upload_consented=upload_consented)
         if not slot:
             return {"ok": False, "error": f"未找到账号槽位: {slot_name}"}
-        return {"ok": True, "slot": slot.model_dump()}
+        return {"ok": True, "slot": slot.to_public_dict()}
 
     @mcp.tool()
     def agent_compose_split_compare(

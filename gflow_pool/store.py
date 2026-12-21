@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from .models import AccountConfig, LaneType, SlotState, SlotStatus, TaskRecord
+from .privacy import redact_secrets, sanitize_meta
 
 
 class PoolStore:
@@ -134,7 +135,7 @@ class PoolStore:
             cooldown_until=float(r["cooldown_until"]),
             total_succeeded=int(r["total_succeeded"]),
             total_failed=int(r["total_failed"]),
-            last_error=r["last_error"],
+            last_error=redact_secrets(r["last_error"]) if r["last_error"] else None,
             last_used_at=float(r["last_used_at"]),
             notes=r["notes"] or "",
         )
@@ -150,8 +151,8 @@ class PoolStore:
             prompt=r["prompt"],
             attempts=int(r["attempts"]),
             output_files=json.loads(r["output_files_json"] or "[]"),
-            error=r["error"],
-            meta=json.loads(r["meta_json"] or "{}"),
+            error=redact_secrets(r["error"]) if r["error"] else None,
+            meta=sanitize_meta(json.loads(r["meta_json"] or "{}")),
             created_at=float(r["created_at"]),
             finished_at=r["finished_at"],
         )
@@ -243,23 +244,25 @@ class PoolStore:
 
     def mark_cooldown(self, slot_name: str, cooldown_seconds: float, reason: str) -> None:
         until = time.time() + max(5.0, cooldown_seconds)
+        safe_reason = redact_secrets(reason)[:400]
         with self._lock, self._conn() as conn:
             conn.execute(
                 """
                 UPDATE slots SET status='cooldown', cooldown_until=?, total_failed=total_failed+1,
                 last_error=? WHERE name=?
                 """,
-                (until, reason[:400], slot_name),
+                (until, safe_reason, slot_name),
             )
 
     def mark_needs_auth(self, slot_name: str, reason: str) -> None:
+        safe_reason = redact_secrets(reason)[:400]
         with self._lock, self._conn() as conn:
             conn.execute(
                 """
                 UPDATE slots SET status='needs_auth', cooldown_until=0.0, total_failed=total_failed+1,
                 last_error=? WHERE name=?
                 """,
-                (reason[:400], slot_name),
+                (safe_reason, slot_name),
             )
 
     def reset_slot(self, slot_name: str, new_credits: int | None = None, upload_consented: bool | None = None) -> SlotState | None:
@@ -282,6 +285,10 @@ class PoolStore:
             return self._row_to_slot(updated) if updated else None
 
     def save_task(self, rec: TaskRecord) -> None:
+        safe_error = redact_secrets(rec.error) if rec.error else None
+        safe_meta = sanitize_meta(rec.meta)
+        rec.error = safe_error
+        rec.meta = safe_meta
         with self._lock, self._conn() as conn:
             conn.execute(
                 """
@@ -307,8 +314,8 @@ class PoolStore:
                     rec.prompt,
                     rec.attempts,
                     json.dumps(rec.output_files, ensure_ascii=False),
-                    rec.error,
-                    json.dumps(rec.meta, ensure_ascii=False),
+                    safe_error,
+                    json.dumps(safe_meta, ensure_ascii=False),
                     rec.created_at,
                     rec.finished_at,
                 ),

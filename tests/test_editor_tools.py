@@ -5,6 +5,9 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
+from gflow_pool import editor_tools
 from gflow_pool.editor_tools import assemble_clips, compose_split_compare, resolve_ffmpeg
 
 
@@ -61,3 +64,33 @@ def test_compose_split_compare_and_assemble(tmp_path: Path):
     )
     assert Path(merged_path).exists()
     assert Path(merged_path).stat().st_size > 1000
+    assert list(tmp_path.glob(".tmp_asm_*")) == []
+    assert list(tmp_path.glob(".tmp_split_*")) == []
+
+
+def test_assemble_clips_cleans_temp_dir_on_failure(tmp_path: Path, monkeypatch):
+    left = tmp_path / "left.mp4"
+    right = tmp_path / "right.mp4"
+    _make_color_clip(left, "0x1e293b", dur=0.8)
+    _make_color_clip(right, "0xea580c", dur=0.8)
+
+    out_target = tmp_path / "final_atomic.mp4"
+    out_target.write_bytes(b"ORIGINAL_VALID_CONTENT")
+
+    orig_run = editor_tools._run_ffmpeg
+    call_counter = {"n": 0}
+
+    def flaky_run(args: list[str]) -> None:
+        call_counter["n"] += 1
+        if call_counter["n"] == 2:
+            raise RuntimeError("模拟第二个片段转码异常")
+        orig_run(args)
+
+    monkeypatch.setattr(editor_tools, "_run_ffmpeg", flaky_run)
+
+    with pytest.raises(RuntimeError, match="模拟第二个片段转码异常"):
+        assemble_clips([str(left), str(right)], out_target)
+
+    # 异常中断后 .tmp_asm_* 临时目录必须被清理干净，且目标文件不被破坏
+    assert list(tmp_path.glob(".tmp_asm_*")) == []
+    assert out_target.read_bytes() == b"ORIGINAL_VALID_CONTENT"
