@@ -123,16 +123,21 @@ gflow-pool serve --config config/accounts.local.json --port 8780
 
 ## 安全与合规边界说明
 
-- **严禁提交真实账号数据**：`config/accounts.local.json`、`config/*.json`（白名单仅保留 `config/accounts.example.json`）、`*.db*`、`*.sqlite*`、`*.log*`、Chrome profile 目录及 `*storage_state*.json` / `*cookies*` 均已默认在 `.gitignore` 中严格拦截；请勿将个人 Cookie、邮箱或代理密码提交进仓库。
-- **全链路凭证脱敏**：Web 看板、HTTP API（`/api/pool/status`、`/api/slots/{slot_name}/reset`）与 MCP 工具（`pool_status`、`pool_reset_slot`）均会自动对代理账密做掩码处理（仅显示 `scheme://***:***@host:port`），并将落盘的报错与历史记录清洗掉 `Cookie` / `Authorization` / `Bearer` Token / 本地用户名路径，仅在拉起隔离的 `gflow-cli` 子进程环境变量时注入真实代理。
-- **开源提交前防泄露自检（零外部依赖）**：
+- **严禁提交真实账号数据**：`config/**/*.json`（白名单仅保留 `config/accounts.example.json`）、`**/accounts.json`、`*.local.json`、`*secret*.json`、`credentials*.json`、`.pool_local.key`、`*.db*`/`*.sqlite*`/`*.log*`、Chrome profile 目录及 `*storage_state*.json` / `*cookies*` 均已默认在 `.gitignore` 中严格拦截（含大小写变体）；请勿将个人 Cookie、邮箱或代理密码提交进仓库。
+- **全链路凭证脱敏与数据库密封**：
+  - Web 看板、HTTP API（`/api/pool/status`、`/api/slots/{slot_name}/reset`）与 MCP 工具（`pool_status`、`pool_reset_slot`）均会自动对代理账密做掩码处理（仅显示 `scheme://***:***@host:port`，含 `?`/`#` 密码与裸代理同样脱敏），并将落盘报错、`prompt`、`output_files` 与历史记录清洗掉 `Cookie`、`__Secure-1PSID`、`access_token`/`refresh_token`、`Bearer` Token、真实邮箱及本地用户名路径。
+  - SQLite 中的代理字段使用同目录 `.pool_local.key` 密封加密存储（防止拷贝 `pool_state.db` 暴露明文口令），仅在拉起隔离的 `gflow-cli` 子进程环境变量时还原注入，直连槽位会显式清除残留 `GFLOW_CLI_BROWSER_PROXY`。
+  - `gflow-pool doctor` 默认对本机路径脱敏展示，仅显式传 `--show-raw-paths` 才输出原始路径。
+- **接口写保护与同源防 CSRF**：`POST` 管理接口默认执行同源 `Origin` / `Referer` / `Host` 校验，并支持通过环境变量 `GFLOW_POOL_API_TOKEN` 开启写接口与 `/mcp` 端点的 Bearer Token 鉴权。
+- **开源提交前防泄露自检（零外部依赖，支持暂存区与 UTF-16 扫描）**：
   ```bash
-  # 手动扫描当前 Git 已跟踪文件与暂存区
-  python scripts/check_secrets.py
+  # 手动扫描当前 Git 已跟踪文件与暂存区（--staged 仅检查暂存索引内容）
+  python scripts/check_secrets.py --staged
   # 或通过 CLI 子命令运行
-  gflow-pool check-secrets
+  gflow-pool check-secrets --staged
 
-  # 可选：接入 .pre-commit-config.yaml 在每次 git commit 前自动拦截泄露
+  # 仓库本地已内置 .git/hooks/pre-commit（调用 scripts/check_secrets.py --staged）；
+  # 也可搭配 .pre-commit-config.yaml 启用：
   pip install pre-commit && pre-commit install
   ```
 - **尊重平台人机校验**：本工具在遭遇账号失效、验证码或一次性版权声明弹窗（`exit 46`）时会**显式停止对应槽位并提示人类确认**，不绕过安全验证或人机校验。

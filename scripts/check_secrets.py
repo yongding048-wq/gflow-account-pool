@@ -24,14 +24,23 @@ def main(argv: list[str] | None = None) -> int:
         help="仓库根目录（默认为脚本所在仓库根目录）",
     )
     parser.add_argument(
+        "--staged",
+        action="store_true",
+        help="仅扫描 Git 暂存区对象内容（git show :<file>），防止暂存区含秘钥而工作区回改绕过",
+    )
+    parser.add_argument(
         "files",
         nargs="*",
-        help="可选：仅扫描指定文件列表（适合 pre-commit 传递暂存文件路径）",
+        help="可选：仅扫描指定文件列表（若文件在 Git 暂存区则同步扫暂存索引对象）",
     )
     args = parser.parse_args(argv)
 
     explicit = args.files if args.files else None
-    scanned, findings = scan_repo_secrets(repo_root=args.root, explicit_files=explicit)
+    scanned, findings = scan_repo_secrets(
+        repo_root=args.root,
+        explicit_files=explicit,
+        staged_only=args.staged,
+    )
     if findings:
         for item in findings:
             loc = f"{item.path}:{item.line}" if item.line else item.path

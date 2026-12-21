@@ -10,13 +10,19 @@ build/
 
 # 本地数据、数据库与运行日志（含常见大小写变体）
 *.db
+*.Db
+*.DB
 *.db*
+*.Db*
 *.DB*
 *.sqlite
+*.SQLite
 *.sqlite*
 *.sqlite3*
 *.SQLITE*
 *.log
+*.Log
+*.LOG
 *.log*
 logs/
 work/
@@ -27,18 +33,25 @@ outputs/
 
 # 本地媒体素材与截图产物（防测试成品或浏览器截屏误入开源库）
 *.png
+*.Png
 *.PNG
 *.jpg
+*.Jpg
 *.JPG
 *.jpeg
+*.Jpeg
 *.JPEG
 *.webp
+*.Webp
 *.WEBP
 *.mp4
+*.Mp4
 *.MP4
 *.mov
+*.Mov
 *.MOV
 *.webm
+*.Webm
 *.WEBM
 screenshots/
 
@@ -48,15 +61,23 @@ screenshots/
 !.env.example
 **/accounts.local.*
 **/*.local.json
+**/accounts.json
+accounts.json
+config/**/*.json
 config/*.json
 !config/accounts.example.json
+*secret*.json
+credentials*.json
+.pool_local.key
 *.pem
 *.key
 *.p12
 *.pfx
 *storage_state*.json
+storage_state*.json
 auth*.json
 session*.json
+cookies*.json
 *cookies*
 cookies*
 profiles/

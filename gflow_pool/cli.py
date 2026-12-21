@@ -13,7 +13,7 @@ from .api import create_web_app
 from .editor_tools import resolve_ffmpeg
 from .gflow_runner import resolve_gflow_bin
 from .mcp_server import build_default_runtime, create_mcp_app
-from .privacy import scan_repo_secrets
+from .privacy import redact_secrets, scan_repo_secrets
 
 
 def resolve_config_path(explicit: str | None) -> Path:
@@ -47,15 +47,25 @@ def main(argv: list[str] | None = None) -> int:
 
     p_doc = sub.add_parser("doctor", help="检查本机 gflow CLI 与 ffmpeg 自动剪辑二进制就绪状态")
     p_doc.add_argument("--config", default=None)
+    p_doc.add_argument(
+        "--show-raw-paths",
+        action="store_true",
+        help="显式输出未脱敏的原始本机配置与二进制路径（默认将用户家目录脱敏为 ~）",
+    )
 
     p_sec = sub.add_parser("check-secrets", help="扫描仓库已跟踪文件与暂存区是否存在登录态/账号/路径泄露")
     p_sec.add_argument("--root", default=".", help="待检查仓库根目录")
+    p_sec.add_argument("--staged", action="store_true", help="仅扫描 Git 暂存区索引对象内容")
     p_sec.add_argument("files", nargs="*", help="可选：仅检查指定文件列表")
 
     args = parser.parse_args(argv)
     if args.cmd == "check-secrets":
         explicit = args.files if args.files else None
-        scanned, findings = scan_repo_secrets(repo_root=args.root, explicit_files=explicit)
+        scanned, findings = scan_repo_secrets(
+            repo_root=args.root,
+            explicit_files=explicit,
+            staged_only=args.staged,
+        )
         if findings:
             for item in findings:
                 loc = f"{item.path}:{item.line}" if item.line else item.path
@@ -73,13 +83,16 @@ def main(argv: list[str] | None = None) -> int:
             ff_path = resolve_ffmpeg()
         except Exception as exc:
             ff_path = f"MISSING ({exc})"
+        out_cfg = str(cfg_path) if args.show_raw_paths else redact_secrets(str(cfg_path))
+        out_gflow = str(gflow_path) if args.show_raw_paths else redact_secrets(str(gflow_path))
+        out_ff = str(ff_path) if args.show_raw_paths else redact_secrets(str(ff_path))
         print(
             json.dumps(
                 {
-                    "config_path": str(cfg_path),
+                    "config_path": out_cfg,
                     "config_exists": cfg_path.exists(),
-                    "gflow_bin": gflow_path,
-                    "ffmpeg_bin": ff_path,
+                    "gflow_bin": out_gflow,
+                    "ffmpeg_bin": out_ff,
                 },
                 ensure_ascii=False,
                 indent=2,

@@ -58,11 +58,14 @@ class SlotState(BaseModel):
     last_error: str | None = None
     last_used_at: float = 0.0
     notes: str = ""
+    owner_pid: int = 0
+    locked_at: float = 0.0
 
     def masked(self) -> "SlotState":
-        """返回对代理账密、报错与备注脱敏后的安全槽位快照，严禁对外暴露明文代理口令。"""
+        """返回对 profile、代理账密、报错与备注脱敏后的安全槽位快照，严禁对外暴露明文凭证。"""
         return self.model_copy(
             update={
+                "profile": redact_secrets(self.profile),
                 "proxy": mask_proxy_url(self.proxy),
                 "last_error": redact_secrets(self.last_error) if self.last_error else None,
                 "notes": redact_secrets(self.notes) if self.notes else "",
@@ -91,9 +94,11 @@ class TaskRecord(BaseModel):
     finished_at: float | None = None
 
     def sanitized(self) -> "TaskRecord":
-        """返回经过异常信息与元信息（含 attempt_history）脱敏后的安全任务副本。"""
+        """返回经过提示词、产物路径、异常信息与元信息（含 attempt_history）全量脱敏后的安全任务副本。"""
         return self.model_copy(
             update={
+                "prompt": redact_secrets(self.prompt),
+                "output_files": [redact_secrets(p) for p in self.output_files],
                 "error": redact_secrets(self.error) if self.error else None,
                 "meta": sanitize_meta(self.meta),
             }

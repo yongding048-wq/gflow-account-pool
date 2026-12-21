@@ -52,7 +52,7 @@ class PoolRouter:
             lane=lane.value,
             action=action,
             status="queued",
-            prompt=prompt[:300],
+            prompt=redact_secrets(prompt[:300]),
             attempts=0,
             created_at=time.time(),
         )
@@ -73,11 +73,12 @@ class PoolRouter:
                     msg = f"链路 [{lane.value}] 当前无健康空闲 Google Flow 账号（请检查积分、授权或冷却状态）"
                 else:
                     msg = f"链路 [{lane.value}] 可用健康账号已全部尝试仍失败；最后报错: {last_err}"
+                safe_msg = redact_secrets(msg)
                 rec.status = "failed"
-                rec.error = msg
+                rec.error = safe_msg
                 rec.finished_at = time.time()
                 self.store.save_task(rec)
-                raise NoHealthySlotError(msg)
+                raise NoHealthySlotError(safe_msg) from None
 
             tried.add(slot.name)
             rec.slot_name = slot.name
@@ -105,7 +106,7 @@ class PoolRouter:
                 rec.error = safe_err
                 rec.finished_at = time.time()
                 self.store.save_task(rec)
-                raise BudgetRejectedError(safe_err) from exc
+                raise BudgetRejectedError(safe_err) from None
 
             except SlotAuthError as exc:
                 last_err = redact_secrets(str(exc))
@@ -126,4 +127,4 @@ class PoolRouter:
         rec.error = redact_secrets(f"连续换号重试 {self.max_failover_attempts} 次均失败: {last_err}")
         rec.finished_at = time.time()
         self.store.save_task(rec)
-        raise RuntimeError(rec.error)
+        raise RuntimeError(rec.error) from None

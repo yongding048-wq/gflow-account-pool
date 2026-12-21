@@ -11,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from .editor_tools import assemble_clips, compose_split_compare
 from .gflow_runner import GflowExecutor, SubprocessGflowExecutor
 from .models import AccountConfig, LaneType
+from .privacy import redact_secrets
 from .router import PoolRouter
 from .store import PoolStore
 
@@ -177,13 +178,16 @@ def create_mcp_app(
         duration_sec: float | None = None,
     ) -> dict[str, Any]:
         """供 AI Agent 在生成完毕后自动剪辑：把原视频与 Google Flow 替换视频合成左右 1:1 同步对比片。"""
-        out = compose_split_compare(
-            left_video=left_video,
-            right_video=right_video,
-            output_path=output_path,
-            orientation=orientation,
-            duration_sec=duration_sec,
-        )
+        try:
+            out = compose_split_compare(
+                left_video=left_video,
+                right_video=right_video,
+                output_path=output_path,
+                orientation=orientation,
+                duration_sec=duration_sec,
+            )
+        except Exception as exc:
+            raise type(exc)(redact_secrets(str(exc))) from None
         return {"ok": True, "output_path": out, "orientation": orientation}
 
     @mcp.tool()
@@ -195,13 +199,16 @@ def create_mcp_app(
         height: int = 720,
     ) -> dict[str, Any]:
         """供 AI Agent 在批生成完毕后自动剪辑：将多个片段统一规格无缝拼接，可选混入配音成片。"""
-        out = assemble_clips(
-            clip_paths=clip_paths,
-            output_path=output_path,
-            audio_path=audio_path,
-            width=width,
-            height=height,
-        )
+        try:
+            out = assemble_clips(
+                clip_paths=clip_paths,
+                output_path=output_path,
+                audio_path=audio_path,
+                width=width,
+                height=height,
+            )
+        except Exception as exc:
+            raise type(exc)(redact_secrets(str(exc))) from None
         return {"ok": True, "output_path": out, "clips_merged": len(clip_paths)}
 
     return mcp

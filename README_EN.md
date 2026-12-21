@@ -27,14 +27,15 @@ gflow-pool serve --config config/accounts.local.json --port 8780
 
 ## Privacy & Secret Leak Protection
 
-- **Strict `.gitignore` Guardrails**: `config/*.json` (except `config/accounts.example.json`), `*.local.json`, `*.db*`, `*.sqlite*`, `*.log*`, Chrome profile directories (`chrome_profile*/`, `user_data/`), `*storage_state*.json`, `*cookies*`, and local media captures are excluded from version control.
-- **Full-Chain Redaction**: Proxy credentials are automatically masked (`scheme://***:***@host:port`) across `SlotState.to_public_dict()`, Web UI, HTTP APIs, and MCP tools (`pool_status`, `pool_reset_slot`), and only passed to the isolated `gflow-cli` subprocess environment. Error messages, SQLite task logs, and `attempt_history` automatically strip `Bearer` tokens, `Cookie`/`Authorization` headers, real emails, and local user home paths.
-- **Pre-Commit & Zero-Dependency Secret Scan**:
+- **Strict `.gitignore` Guardrails**: `config/**/*.json` (except `config/accounts.example.json`), `**/accounts.json`, `*.local.json`, `*secret*.json`, `credentials*.json`, `.pool_local.key`, `*.db*`, `*.sqlite*`, `*.log*`, Chrome profile directories (`chrome_profile*/`, `user_data/`), `*storage_state*.json`, `cookies*.json`, and local media captures are excluded from version control (with common case variants).
+- **Full-Chain Redaction & Sealed DB Storage**: Proxy credentials (including bare `user:pass@host:port` and passwords containing `?` or `#`) are masked (`scheme://***:***@host:port`) across `SlotState.to_public_dict()`, Web UI, HTTP APIs, and MCP tools (`pool_status`, `pool_reset_slot`), sealed at rest in SQLite via `.pool_local.key`, and only passed to the isolated `gflow-cli` subprocess environment (with `GFLOW_CLI_BROWSER_PROXY` explicitly cleared for direct slots). Error messages, `prompt`, `output_files`, SQLite task logs, and `attempt_history` strip Google cookies (`__Secure-1PSID`, etc.), JSON tokens (`access_token`, `refresh_token`, etc.), `Bearer` tokens, real emails, and local user home paths. `gflow-pool doctor` redacts paths unless `--show-raw-paths` is explicitly provided.
+- **API Write Protection & Live `/mcp` Endpoint**: State-mutating `POST` endpoints enforce same-origin `Origin`/`Referer`/`Host` checks against CSRF and support optional `GFLOW_POOL_API_TOKEN` Bearer authentication (covering both write APIs and the mounted `/mcp` Streamable HTTP endpoint).
+- **Pre-Commit & Zero-Dependency Secret Scan (with UTF-16 & Staged Index Support)**:
   ```bash
-  python scripts/check_secrets.py
+  python scripts/check_secrets.py --staged
   # or via CLI:
-  gflow-pool check-secrets
-  # optional pre-commit hook (.pre-commit-config.yaml):
+  gflow-pool check-secrets --staged
+  # local .git/hooks/pre-commit is configured; optional framework hook (.pre-commit-config.yaml):
   pip install pre-commit && pre-commit install
   ```
 

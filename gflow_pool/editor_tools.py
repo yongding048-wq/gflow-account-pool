@@ -34,12 +34,34 @@ def resolve_ffmpeg() -> str:
     raise FileNotFoundError("未找到 ffmpeg 可执行文件，请安装 ffmpeg 或设置 FFMPEG_PATH 环境变量。")
 
 
-def _run_ffmpeg(args: list[str]) -> None:
+def _run_ffmpeg(args: list[str], timeout_sec: int = 300) -> None:
     ff = resolve_ffmpeg()
     cmd = [ff, "-y", *args]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        safe_stderr = redact_secrets(err_s)[-800:]
+        safe_cmd = redact_secrets(" ".join(cmd))
+        raise RuntimeError(f"FFmpeg 执行超时 ({timeout_sec}s):\n{safe_cmd}\n{safe_stderr}") from None
+    except OSError as exc:
+        raise RuntimeError(redact_secrets(f"启动 FFmpeg 失败: {exc}")) from None
     if res.returncode != 0:
-        raise RuntimeError(redact_secrets(f"FFmpeg 执行失败:\n{' '.join(cmd)}\n{res.stderr[-800:]}"))
+        safe_cmd = redact_secrets(" ".join(cmd))
+        safe_stderr = redact_secrets(res.stderr or "")[-800:]
+        raise RuntimeError(f"FFmpeg 执行失败:\n{safe_cmd}\n{safe_stderr}")
+
+
+def _escape_concat_path(p: Path) -> str:
+    """按 FFmpeg concat demuxer 规则转义路径中的单引号，避免路径含撇号时语法截断。"""
+    return p.as_posix().replace("'", "'\\''")
 
 
 def compose_split_compare(
@@ -59,9 +81,9 @@ def compose_split_compare(
     rp = Path(right_video)
     out = Path(output_path)
     if not lp.exists():
-        raise FileNotFoundError(f"左侧原视频不存在: {lp}")
+        raise FileNotFoundError(redact_secrets(f"左侧原视频不存在: {lp}"))
     if not rp.exists():
-        raise FileNotFoundError(f"右侧生成视频不存在: {rp}")
+        raise FileNotFoundError(redact_secrets(f"右侧生成视频不存在: {rp}"))
     out.parent.mkdir(parents=True, exist_ok=True)
 
     if orientation == "16:9":
@@ -127,14 +149,14 @@ def assemble_clips(
     resolved = [Path(p) for p in clip_paths]
     for p in resolved:
         if not p.exists():
-            raise FileNotFoundError(f"待拼接片段不存在: {p}")
+            raise FileNotFoundError(redact_secrets(f"待拼接片段不存在: {p}"))
 
     out = Path(output_path)
     ap: Path | None = None
     if audio_path:
         ap = Path(audio_path)
         if not ap.exists():
-            raise FileNotFoundError(f"音轨文件不存在: {ap}")
+            raise FileNotFoundError(redact_secrets(f"音轨文件不存在: {ap}"))
 
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp_asm_{out.stem}_", dir=str(out.parent)))
@@ -162,7 +184,7 @@ def assemble_clips(
             norm_files.append(np)
 
         concat_txt = tmp_dir / "concat.txt"
-        concat_txt.write_text("\n".join(f"file '{p.as_posix()}'" for p in norm_files), encoding="utf-8")
+        concat_txt.write_text("\n".join(f"file '{_escape_concat_path(p)}'" for p in norm_files), encoding="utf-8")
 
         tmp_out = tmp_dir / f"merged{out.suffix or '.mp4'}"
         args = ["-f", "concat", "-safe", "0", "-i", str(concat_txt)]

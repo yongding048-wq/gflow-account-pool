@@ -332,19 +332,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <script>
     const SAFE_STATUS = new Set(['ready', 'busy', 'cooldown', 'needs_auth']);
 
-    function escapeHtml(val) {
-      return String(val ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
-    }
-
     function maskProxyDisplay(proxy) {
       const raw = String(proxy || '').trim();
       if (!raw) return '直连';
-      return raw.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/?#"']+)@/g, '$1***:***@');
+      if (raw.includes('://')) {
+        return raw.replace(
+          /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/:?#,;"'<>@=]+(?::[^\s,;"'<>]+)?)@/,
+          '$1***:***@'
+        );
+      }
+      return raw.replace(
+        /^([A-Za-z0-9._%+\-]+):([^\s@,;\"'<>]+)@([A-Za-z0-9.\-\[\]:]+(?::\d{1,5})?)$/,
+        '***:***@$3'
+      );
     }
 
     function safeStatusClass(status) {
@@ -471,13 +471,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     }
 
     async function resetSlot(name) {
-      await fetch(`/api/slots/${encodeURIComponent(name)}/reset`, { method: 'POST' });
+      const res = await fetch(`/api/slots/${encodeURIComponent(name)}/reset`, { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(`恢复失败 (${res.status}): ${err.detail || '请检查权限或同源策略'}`);
+        return;
+      }
       showToast(`已恢复槽位 [${name}] 至健康接单队列`);
       refreshState();
     }
 
     async function simulateFailover() {
       const res = await fetch('/api/pool/simulate-failover', { method: 'POST' });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        showToast(`演示失败 (${res.status}): ${err.detail || '请检查权限或同源策略'}`);
+        return;
+      }
       const data = await res.json();
       showToast(data.message || '模拟熔断并自动切换接力完成');
       refreshState();

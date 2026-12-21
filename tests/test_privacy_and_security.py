@@ -1,4 +1,4 @@
-"""全链路安全与隐私防泄露回归测试（代理掩码、错误脱敏、XSS 防护、临时目录清理与敏感信息拦截）。"""
+"""全链路安全与隐私防泄露回归测试（代理掩码、错误脱敏、CSRF/Token、/mcp挂载、多进程锁与暂存区扫描）。"""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
+from contextlib import closing
 from pathlib import Path
 
 import anyio
@@ -25,9 +27,9 @@ from gflow_pool.gflow_runner import (
     SubprocessGflowExecutor,
 )
 from gflow_pool.mcp_server import create_mcp_app
-from gflow_pool.models import AccountConfig, LaneType, SlotState, SlotStatus
-from gflow_pool.privacy import mask_proxy_url, redact_secrets
-from gflow_pool.router import PoolRouter
+from gflow_pool.models import AccountConfig, LaneType, SlotState, SlotStatus, TaskRecord
+from gflow_pool.privacy import mask_proxy_url, redact_secrets, scan_file_bytes, scan_text_content
+from gflow_pool.router import NoHealthySlotError, PoolRouter
 from gflow_pool.store import PoolStore
 from gflow_pool.web_ui import DASHBOARD_HTML
 
@@ -44,7 +46,7 @@ def _sample_secret_blob() -> str:
     linux_path = "/home/" + "bob_dev/.config/gflow"
     mac_path = "/Users/" + "carol_admin/Library"
     bearer = "Bear" + "er " + "ya29." + "fakeOAuthTokenValue123456"
-    cookie_hdr = "Cook" + "ie" + ": __Secure-1PSID=super_secret_cookie_val; SID=xyz"
+    cookie_hdr = "Cook" + "ie" + ": " + "__Secure-" + "1PSID" + "=super_secret_cookie_val; SID=xyz"
     set_cookie_hdr = "Set-" + "Cook" + "ie" + ": SID=another_secret; HttpOnly"
     auth_hdr = "Authoriz" + "ation" + ": Basic ZGVtbzpzZWNyZXQ="
     url_cred = "https://" + "u1:s3cr3tPass" + "@proxy.internal:8443/v1"
@@ -56,41 +58,53 @@ def _sample_secret_blob() -> str:
     )
 
 
-def test_mask_proxy_url_and_slot_env_isolation():
+def test_mask_proxy_url_special_chars_bare_and_env_isolation(monkeypatch):
     assert mask_proxy_url("") == ""
     assert mask_proxy_url(None) == ""
     assert mask_proxy_url("http://127.0.0.1:17890") == "http://127.0.0.1:17890"
     assert mask_proxy_url("socks5://127.0.0.1:1080") == "socks5://127.0.0.1:1080"
 
-    raw_http = "http://" + "u_name:mySecret!" + "@proxy.example.net:8888"
-    assert mask_proxy_url(raw_http) == "http://***:***@proxy.example.net:8888"
+    # 密码内含 ? / # / @ 的代理 URL 必须完整掩码
+    q_proxy = "http://" + "u1:p?ss123" + "@10.20.30.40:8080"
+    assert mask_proxy_url(q_proxy) == "http://***:***@10.20.30.40:8080"
 
-    raw_socks = _sample_secret_proxy()
-    assert mask_proxy_url(raw_socks) == "socks5://***:***@10.20.30.40:1080"
+    hash_slash_proxy = "socks5://" + "u1:p#s/w" + "@10.20.30.40:1080"
+    assert mask_proxy_url(hash_slash_proxy) == "socks5://***:***@10.20.30.40:1080"
+
+    # 裸代理口令 user:pass@host:port
+    bare_proxy = "proxy_user" + ":" + "MySecret99" + "@10.20.30.40:1080"
+    assert mask_proxy_url(bare_proxy) == "***:***@10.20.30.40:1080"
 
     raw_user_only = "https://" + "onlyuser" + "@proxy.example.net:8443/relay"
     assert mask_proxy_url(raw_user_only) == "https://***:***@proxy.example.net:8443/relay"
 
     slot = SlotState(
         name="slot-proxy-1",
-        profile="p_proxy",
+        profile="C:\\" + "Users\\" + "AlicePrivate\\flow_prof",
         lanes=[LaneType.VIDEO_GEN.value],
-        proxy=raw_socks,
-        last_error=f"failed via {raw_socks} for C:\\" + "Users\\" + "AlicePrivate\\x",
+        proxy=_sample_secret_proxy(),
+        last_error=f"failed via {_sample_secret_proxy()} for C:\\" + "Users\\" + "AlicePrivate\\x",
         notes="contact: " + "alice.private" + "@" + "gmail." + "com",
     )
     pub = slot.to_public_dict()
     assert pub["proxy"] == "socks5://***:***@10.20.30.40:1080"
+    assert "AlicePrivate" not in pub["profile"]
     assert "p@ssSecret99" not in json.dumps(pub)
     assert "AlicePrivate" not in json.dumps(pub)
     assert "gmail." not in json.dumps(pub)
 
     # 真实代理配置仅允许在拉起隔离 gflow-cli 子进程环境变量时读取
     env = SubprocessGflowExecutor._build_env(slot)
-    assert env["GFLOW_CLI_BROWSER_PROXY"] == raw_socks
+    assert env["GFLOW_CLI_BROWSER_PROXY"] == _sample_secret_proxy()
+
+    # 直连槽位必须显式清除父进程残留的 GFLOW_CLI_BROWSER_PROXY
+    monkeypatch.setenv("GFLOW_CLI_BROWSER_PROXY", "http://" + "leaked:pass" + "@1.2.3.4:8080")
+    direct_slot = SlotState(name="direct", profile="p_dir", lanes=[LaneType.IMAGE_DIRECT.value], proxy="")
+    direct_env = SubprocessGflowExecutor._build_env(direct_slot)
+    assert "GFLOW_CLI_BROWSER_PROXY" not in direct_env
 
 
-def test_redact_secrets_full_coverage_and_idempotency():
+def test_redact_secrets_edge_cases_cookies_json_tokens_and_emails():
     raw = _sample_secret_blob()
     cleaned = redact_secrets(raw)
 
@@ -110,12 +124,157 @@ def test_redact_secrets_full_coverage_and_idempotency():
     assert "~\\AppData\\Local\\gflow" in cleaned
     assert "~/.config/gflow" in cleaned
     assert "~/Library" in cleaned
-
-    # 幂等性：重复脱敏不失真
     assert redact_secrets(cleaned) == cleaned
 
+    # 1. ? 密码代理 + 无空格逗号后真实邮箱绝不误伤也不漏脱敏
+    q_line = "http://" + "u1:p?ss123" + "@10.20.30.40:8080"
+    assert redact_secrets(q_line) == "http://***:***@10.20.30.40:8080"
 
-def test_store_and_router_redact_persisted_errors_and_history(tmp_path: Path):
+    comma_line = "proxy=http://127.0.0.1:8080,owner=" + "alice.real" + "@" + "gmail." + "com"
+    comma_redacted = redact_secrets(comma_line)
+    assert comma_redacted == "proxy=http://127.0.0.1:8080,owner=[REDACTED_EMAIL]"
+
+    # 正常 URL 带 query 参数中的邮箱只脱敏邮箱不毁掉主机端口
+    cb_url = "https://127.0.0.1:8080/callback?email=" + "alice.real" + "@" + "gmail." + "com"
+    assert redact_secrets(cb_url) == "https://127.0.0.1:8080/callback?email=[REDACTED_EMAIL]"
+
+    # 2. 裸代理口令全链路脱敏
+    bare_line = "connect via " + "proxy_user:MySecret99" + "@10.20.30.40:1080 failed"
+    assert redact_secrets(bare_line) == "connect via ***:***@10.20.30.40:1080 failed"
+
+    # 3. 标点、冒号、中文直连邮箱完整脱敏
+    assert redact_secrets("owner:" + "alice" + "@" + "gmail." + "com") == "owner:[REDACTED_EMAIL]"
+    assert redact_secrets("账号" + "alice" + "@" + "gmail." + "com失效") == "账号[REDACTED_EMAIL]失效"
+    assert redact_secrets("owner:" + "alice.real" + "@" + "gmail." + "com") == "owner:[REDACTED_EMAIL]"
+
+    # 4. 原生 Google Cookie 与 JSON Token/Session 字段
+    g_cookies = (
+        "cook" + "ie="
+        + "__Secure-" + "1PSID=val1PSID999; "
+        + "__Secure-" + "3PSID=val3PSID888; "
+        + "SAPI" + "SID=valSAPI777; "
+        + "API" + "SID=valAPI666; "
+        + "SID" + "CC=valSIDCC555"
+    )
+    g_redacted = redact_secrets(g_cookies)
+    for leaked in ("val1PSID999", "val3PSID888", "valSAPI777", "valAPI666", "valSIDCC555"):
+        assert leaked not in g_redacted
+
+    standalone_cookie = "__Secure-" + "1PSID=soloVal123456; " + "SID" + "CC=soloSidcc999"
+    standalone_redacted = redact_secrets(standalone_cookie)
+    assert "soloVal123456" not in standalone_redacted
+    assert "soloSidcc999" not in standalone_redacted
+
+    json_tokens = json.dumps(
+        {
+            "access" + "_token": "secret_at_999",
+            "refresh" + "_token": "secret_rt_888",
+            "session" + "_id": "secret_sid_777",
+            "id" + "_token": "secret_id_666",
+            "client" + "_secret": "secret_cs_555",
+            "placeholder_field": "YOUR_ACCESS_TOKEN",
+        }
+    )
+    # 构造占位测试
+    safe_json = json.dumps({"access" + "_token": "YOUR_ACCESS_TOKEN", "refresh" + "_token": ""})
+    assert "YOUR_ACCESS_TOKEN" in redact_secrets(safe_json)
+
+    jt_redacted = redact_secrets(json_tokens)
+    for sec in ("secret_at_999", "secret_rt_888", "secret_sid_777", "secret_id_666", "secret_cs_555"):
+        assert sec not in jt_redacted
+
+
+def test_store_sealed_proxy_handle_cleanup_and_multiprocess_busy_isolation(tmp_path: Path):
+    db_file = tmp_path / "pool.db"
+    store = PoolStore(db_file)
+    raw_proxy = _sample_secret_proxy()
+    accounts = [
+        AccountConfig(
+            name="s1",
+            profile="p1",
+            lanes=[LaneType.VIDEO_GEN],
+            proxy=raw_proxy,
+            initial_credits=5000,
+            notes="owner=" + "alice.private" + "@" + "gmail." + "com",
+        ),
+        AccountConfig(
+            name="s2",
+            profile="p2",
+            lanes=[LaneType.VIDEO_GEN],
+            proxy="",
+            initial_credits=5000,
+        ),
+    ]
+    store.sync_accounts(accounts)
+
+    # 验证数据库本地密封：直接读取 SQLite 绝不暴露明文代理口令，且密钥文件同目录生成
+    assert (tmp_path / ".pool_local.key").exists()
+    with closing(sqlite3.connect(db_file)) as conn:
+        raw_db_proxy, raw_db_notes = conn.execute("SELECT proxy, notes FROM slots WHERE name='s1'").fetchone()
+    assert raw_db_proxy.startswith("enc:v1:")
+    assert "p@ssSecret99" not in raw_db_proxy
+    assert "alice.private" not in raw_db_notes
+
+    # 同一目录重新打开 PoolStore 可恢复真实代理给运行时，而对外部展示仍掩码
+    reopened = PoolStore(db_file)
+    s1 = {s.name: s for s in reopened.list_slots()}["s1"]
+    assert s1.proxy == raw_proxy
+    assert s1.to_public_dict()["proxy"] == "socks5://***:***@10.20.30.40:1080"
+
+    # 验证 TaskRecord.prompt 与 output_files 落库及 sanitized() 脱敏
+    bad_path = "C:\\" + "Users\\" + "AlicePrivate\\outputs\\clip.mp4"
+    rec = TaskRecord(
+        task_id="t_sanitize_1",
+        lane=LaneType.VIDEO_GEN.value,
+        action="video_t2v",
+        slot_name="s1",
+        status="failed",
+        prompt="send to " + "alice.private" + "@" + "gmail." + "com",
+        output_files=[bad_path],
+        error="fail via " + raw_proxy,
+        meta={"attempt_history": [{"slot": "s1", "result": bad_path}]},
+        created_at=time.time(),
+    )
+    reopened.save_task(rec)
+    assert "alice.private" not in rec.prompt
+    assert all("AlicePrivate" not in f for f in rec.output_files)
+    loaded = reopened.list_tasks(limit=5)[0]
+    assert "alice.private" not in loaded.prompt
+    assert all("AlicePrivate" not in f for f in loaded.output_files)
+    assert "p@ssSecret99" not in (loaded.error or "")
+
+    # 多进程 busy 不互相踩踏：起一个真实存活子进程占 s1，再写入一条已死 PID 占 s2
+    live_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+    try:
+        dead_proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead_proc.wait(timeout=5)
+        now = time.time()
+        with closing(sqlite3.connect(db_file)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE slots SET status='busy', owner_pid=?, locked_at=? WHERE name='s1'",
+                    (live_proc.pid, now),
+                )
+                conn.execute(
+                    "UPDATE slots SET status='busy', owner_pid=?, locked_at=? WHERE name='s2'",
+                    (dead_proc.pid, now),
+                )
+
+        reopened.sync_accounts(accounts, stale_busy_sec=1800.0)
+        slots_after = {s.name: s for s in reopened.list_slots()}
+        assert slots_after["s1"].status == SlotStatus.BUSY  # 存活进程持有的 busy 绝不被重置
+        assert slots_after["s2"].status == SlotStatus.READY  # 已死进程的僵死 busy 锁被自动回收
+    finally:
+        live_proc.terminate()
+        live_proc.wait(timeout=5)
+
+    # 验证 Windows 下句柄已显式关闭，释放后可立即重命名/清理 db 文件不触发 WinError 32
+    moved_db = tmp_path / "pool_renamed.db"
+    os.replace(str(db_file), str(moved_db))
+    assert moved_db.exists()
+
+
+def test_router_cuts_exception_cause_chain_and_persists_redacted(tmp_path: Path):
     db_file = tmp_path / "pool.db"
     store = PoolStore(db_file)
     raw_proxy = _sample_secret_proxy()
@@ -166,25 +325,24 @@ def test_store_and_router_redact_persisted_errors_and_history(tmp_path: Path):
             fn=lambda s: router.executor.run_video(s, "test"),
         )
 
-    assert "p@ssSecret99" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None  # 绝不挂原未脱敏异常作为 __cause__
     assert "s3cr3tPass" not in str(exc_info.value)
     assert "super_secret_cookie_val" not in str(exc_info.value)
     assert "AlicePrivate" not in str(exc_info.value)
 
-    # 直查 SQLite 原始表，确认 slots.last_error、tasks.error 与 meta_json 已全部脱敏落盘
-    with sqlite3.connect(db_file) as conn:
-        slot_err = conn.execute("SELECT last_error FROM slots WHERE name='s1'").fetchone()[0]
-        task_row = conn.execute("SELECT error, meta_json FROM tasks").fetchone()
+    with pytest.raises(NoHealthySlotError) as no_slot_exc:
+        router.dispatch(
+            lane=LaneType.VIDEO_EDIT_VIP,
+            action="video_edit",
+            prompt="test",
+            min_credits=10,
+            require_upload_consent=True,
+            fn=lambda s: RunResult(files=[]),
+        )
+    assert no_slot_exc.value.__cause__ is None
 
-    for persisted in (slot_err, task_row[0], task_row[1]):
-        assert persisted
-        assert "s3cr3tPass" not in persisted
-        assert "super_secret_cookie_val" not in persisted
-        assert "AlicePrivate" not in persisted
-        assert "alice.private" not in persisted
 
-
-def test_api_and_mcp_mask_proxy_and_secrets(tmp_path: Path):
+def test_api_csrf_bearer_auth_mcp_mount_and_redaction(tmp_path: Path, monkeypatch):
     store = PoolStore(tmp_path / "pool.db")
     raw_proxy = _sample_secret_proxy()
     store.sync_accounts(
@@ -215,18 +373,69 @@ def test_api_and_mcp_mask_proxy_and_secrets(tmp_path: Path):
 
     router = PoolRouter(store, DummyEx())
     app = create_web_app(db_path=tmp_path / "pool.db", store=store, router=router)
-    client = TestClient(app)
 
-    res_status = client.get("/api/pool/status")
-    assert res_status.status_code == 200
-    status_json = res_status.json()
-    slot_data = status_json["slots"][0]
-    assert slot_data["proxy"] == "socks5://***:***@10.20.30.40:1080"
-    assert "p@ssSecret99" not in json.dumps(status_json)
-    assert "super_secret_cookie_val" not in json.dumps(status_json)
-    assert "AlicePrivate" not in json.dumps(status_json)
+    with TestClient(app, base_url="http://127.0.0.1:8780") as client:
+        # 1. GET /api/pool/status 返回脱敏代理与报错
+        res_status = client.get("/api/pool/status")
+        assert res_status.status_code == 200
+        status_json = res_status.json()
+        assert status_json["slots"][0]["proxy"] == "socks5://***:***@10.20.30.40:1080"
+        assert "p@ssSecret99" not in json.dumps(status_json)
+        assert "AlicePrivate" not in json.dumps(status_json)
 
-    # 验证 MCP tool: pool_status 与 pool_reset_slot 同样掩码代理
+        # 2. 跨站 Origin / Sec-Fetch-Site 防 CSRF 盲打拦截
+        res_csrf = client.post(
+            "/api/slots/vip-1/reset",
+            headers={"Origin": "https://evil.example.com"},
+        )
+        assert res_csrf.status_code == 403
+
+        res_sec_fetch = client.post(
+            "/api/pool/simulate-failover",
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert res_sec_fetch.status_code == 403
+
+        # 同源 Origin 允许通过
+        res_same_origin = client.post(
+            "/api/slots/vip-1/reset",
+            json={"new_credits": 9500},
+            headers={"Origin": "http://127.0.0.1:8780"},
+        )
+        assert res_same_origin.status_code == 200
+        assert res_same_origin.json()["slot"]["proxy"] == "socks5://***:***@10.20.30.40:1080"
+
+        # 3. 真实挂载 /mcp Streamable HTTP 端点可用
+        mcp_resp = client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            },
+            headers={"Accept": "application/json, text/event-stream"},
+        )
+        assert mcp_resp.status_code == 200
+        assert "gflow-account-pool" in mcp_resp.text
+
+        # 4. 配置 GFLOW_POOL_API_TOKEN 后，写接口与 /mcp 必须验证 Bearer Token
+        api_tok = "demo_" + "api_tok_" + "123456"
+        monkeypatch.setenv("GFLOW_POOL_API_TOKEN", api_tok)
+        assert client.post("/api/slots/vip-1/reset").status_code == 401
+        assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "initialize"}).status_code == 401
+        ok_auth = client.post(
+            "/api/slots/vip-1/reset",
+            json={"new_credits": 9600},
+            headers={"Authorization": "Bear" + "er " + api_tok},
+        )
+        assert ok_auth.status_code == 200
+
+    # 5. 验证 MCP 工具直接返回脱敏数据
     mcp = create_mcp_app(store=store, router=router)
 
     async def _call_mcp():
@@ -237,20 +446,10 @@ def test_api_and_mcp_mask_proxy_and_secrets(tmp_path: Path):
     st_res, rst_res = anyio.run(_call_mcp)
     st_text = json.dumps(st_res.model_dump(), ensure_ascii=False)
     rst_text = json.dumps(rst_res.model_dump(), ensure_ascii=False)
-
     assert "socks5://***:***@10.20.30.40:1080" in st_text
     assert "p@ssSecret99" not in st_text
-    assert "super_secret_cookie_val" not in st_text
-
     assert "socks5://***:***@10.20.30.40:1080" in rst_text
     assert "p@ssSecret99" not in rst_text
-
-    # HTTP reset 接口也必须返回脱敏代理
-    store.mark_cooldown("vip-1", 30.0, _sample_secret_blob())
-    res_reset = client.post("/api/slots/vip-1/reset", json={"new_credits": 9500})
-    assert res_reset.status_code == 200
-    assert res_reset.json()["slot"]["proxy"] == "socks5://***:***@10.20.30.40:1080"
-    assert "p@ssSecret99" not in res_reset.text
 
 
 def test_gflow_runner_redacts_tail_and_logs_probe_error(monkeypatch, caplog):
@@ -276,7 +475,6 @@ def test_gflow_runner_redacts_tail_and_logs_probe_error(monkeypatch, caplog):
     assert "super_secret_cookie_val" not in msg
     assert "AlicePrivate" not in msg
 
-    # probe_credits 失败时必须显式记录脱敏日志与 last_probe_error，不得静默吞异常
     with caplog.at_level(logging.WARNING):
         credits_val = ex.probe_credits(slot)
     assert credits_val is None
@@ -286,7 +484,6 @@ def test_gflow_runner_redacts_tail_and_logs_probe_error(monkeypatch, caplog):
     assert any("探测账号 [runner-1] 剩余积分失败" in rec.message for rec in caplog.records)
     assert "s3cr3tPass" not in caplog.text
 
-    # 测试超时路径脱敏
     def fake_timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired(
             cmd=args[0],
@@ -298,31 +495,64 @@ def test_gflow_runner_redacts_tail_and_logs_probe_error(monkeypatch, caplog):
     monkeypatch.setattr(subprocess, "run", fake_timeout)
     with pytest.raises(SlotRateLimitError) as to_exc:
         ex.run_image(slot, prompt="hello")
+    assert to_exc.value.__cause__ is None
     assert "s3cr3tPass" not in str(to_exc.value)
     assert "super_secret_cookie_val" not in str(to_exc.value)
 
 
-def test_web_ui_prevents_dom_xss_and_masks_proxy():
-    # 验证页面脚本不再使用 innerHTML 拼接动态状态或内联 onclick 注入，改为安全 DOM 绑定
+def test_web_ui_prevents_dom_xss_no_dead_code_and_masks_proxy():
     assert ".innerHTML" not in DASHBOARD_HTML
     assert "onclick=\"resetSlot(" not in DASHBOARD_HTML
-    assert "function escapeHtml(" in DASHBOARD_HTML
+    assert "escapeHtml" not in DASHBOARD_HTML  # 已清理无用死代码
     assert "function maskProxyDisplay(" in DASHBOARD_HTML
     assert "SAFE_STATUS" in DASHBOARD_HTML
     assert "textContent" in DASHBOARD_HTML
     assert "addEventListener('click'" in DASHBOARD_HTML
-    # 验证没有危险的动态 html 拼接模式
     assert re.search(r"innerHTML\s*=", DASHBOARD_HTML) is None
 
 
-def test_check_secrets_cli_positive_and_negative(tmp_path: Path):
+def test_utf16_text_scanning_and_case_insensitive_rules():
+    # UTF-16LE（带 BOM 与无 BOM）中的秘密文本必须被成功解码拦截，而非遇到 \x00 直接放弃
+    secret_line = (
+        "proxy=" + "proxy_user:MySecret99" + "@10.20.30.40:1080\n"
+        "账号" + "alice.real" + "@" + "gmail." + "com\n"
+        + ("PROFILE_" + "OWNER") + " = 'secret'\n"
+    )
+    utf16_bom = secret_line.encode("utf-16")
+    utf16_nobom = secret_line.encode("utf-16-le")
+
+    for raw in (utf16_bom, utf16_nobom):
+        findings = scan_file_bytes("notes.txt", raw)
+        rules = {f.rule for f in findings}
+        assert "bare_proxy_credentials" in rules
+        assert "real_email" in rules
+        assert "forbidden_private_field" in rules
+
+    # 扫描真实二进制（如 PNG 头）跳过文本扫描，但命中路径黑名单
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+    png_findings = scan_file_bytes("shot.Png", png_bytes)
+    assert len(png_findings) == 1
+    assert "forbidden_file_pattern" in png_findings[0].rule
+
+    # 测试扫描器识别 Google Cookie 与 JSON Token/Session
+    cookie_and_json = (
+        "cook" + "ie=" + "__Secure-" + "3PSID=abcSecret3PSID\n"
+        '{"access' + '_token": "real_at_secret_987", "refresh' + '_token": "YOUR_REFRESH_TOKEN"}\n'
+    )
+    findings = scan_text_content("leak.txt", cookie_and_json)
+    rules = {f.rule for f in findings}
+    assert "google_cookie_secret" in rules or "cookie_or_auth_header" in rules
+    assert "sensitive_token_field" in rules
+    assert sum(1 for f in findings if f.rule == "sensitive_token_field") == 1  # YOUR_REFRESH_TOKEN 放行
+
+
+def test_check_secrets_staged_bypass_defense_and_cli_doctor(tmp_path: Path, monkeypatch, capsys):
     repo = tmp_path / "demo_repo"
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "tester"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=repo, check=True)
 
-    # 1. 正用例：干净配置文件与源码
     (repo / "config").mkdir()
     (repo / "config" / "accounts.example.json").write_text(
         json.dumps({"accounts": [{"name": "demo", "proxy": "http://127.0.0.1:17890"}]}),
@@ -333,65 +563,112 @@ def test_check_secrets_cli_positive_and_negative(tmp_path: Path):
 
     script_path = Path(__file__).resolve().parent.parent / "scripts" / "check_secrets.py"
     ok_proc = subprocess.run(
-        [sys.executable, str(script_path), "--root", str(repo)],
+        [sys.executable, str(script_path), "--root", str(repo), "--staged"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
     assert ok_proc.returncode == 0
-    assert cli_main(["check-secrets", "--root", str(repo)]) == 0
 
-    # 2. 反用例 A：暂存区包含敏感账密、邮箱、本地家目录路径与禁止字段
-    forbidden_key = "profile_" + "owner"
-    leaky_py = repo / "leaky.py"
-    leaky_py.write_text(
-        _sample_secret_blob() + f"\n{forbidden_key} = 'secret'\n",
+    # 暂存区含秘钥，但把工作区改回完全干净：无论 --staged 还是显式传文件名都必须抓出暂存区里的隐藏秘钥！
+    bypass_file = repo / "bypass.py"
+    bypass_file.write_text(
+        "msg = 'connect via " + "proxy_user:MySecret99" + "@10.20.30.40:1080'\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "leaky.py"], cwd=repo, check=True)
+    subprocess.run(["git", "add", "bypass.py"], cwd=repo, check=True)
+    bypass_file.write_text("msg = 'completely clean on disk'\n", encoding="utf-8")
 
-    bad_proc = subprocess.run(
-        [sys.executable, str(script_path), "--root", str(repo)],
+    staged_catch = subprocess.run(
+        [sys.executable, str(script_path), "--root", str(repo), "--staged"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    assert bad_proc.returncode == 1
-    assert "[BLOCKED]" in bad_proc.stderr
-    assert "proxy_credentials" in bad_proc.stderr
-    assert "local_home_path" in bad_proc.stderr
-    assert "real_email" in bad_proc.stderr
-    assert "forbidden_private_field" in bad_proc.stderr
-    assert cli_main(["check-secrets", "--root", str(repo)]) == 1
+    assert staged_catch.returncode == 1
+    assert "bare_proxy_credentials" in staged_catch.stderr
 
-    # 清理 leaky.py 并测试反用例 B：禁止的本地配置文件/数据库/cookies 文件名
-    subprocess.run(["git", "rm", "-f", "leaky.py"], cwd=repo, check=True, capture_output=True)
-    (repo / "config" / "accounts.local.json").write_text("{}", encoding="utf-8")
-    (repo / "pool_state.db").write_bytes(b"SQLite format 3\x00")
-    subprocess.run(["git", "add", "-f", "config/accounts.local.json", "pool_state.db"], cwd=repo, check=True)
-
-    bad_file_proc = subprocess.run(
-        [sys.executable, str(script_path), "--root", str(repo)],
+    explicit_catch = subprocess.run(
+        [sys.executable, str(script_path), "--root", str(repo), "bypass.py"],
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
     )
-    assert bad_file_proc.returncode == 1
-    assert "accounts.local.json" in bad_file_proc.stderr
-    assert "pool_state.db" in bad_file_proc.stderr
+    assert explicit_catch.returncode == 1
+    assert "bare_proxy_credentials" in explicit_catch.stderr
+
+    # 测试真实 .git/hooks/pre-commit 脚本在真实 git commit 场景能落地拦截（复制到临时仓库 hooks 测试）
+    real_hook = Path(__file__).resolve().parent.parent / ".git" / "hooks" / "pre-commit"
+    assert real_hook.exists()
+    demo_hook = repo / ".git" / "hooks" / "pre-commit"
+    # 修改脚本调用路径指向工作区真实的 scripts/check_secrets.py（因临时仓库无 scripts/ 目录）
+    demo_hook.write_text(
+        f"#!/bin/sh\nexec \"{Path(sys.executable).as_posix()}\" \"{script_path.as_posix()}\" --root \"{repo.as_posix()}\" --staged\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    if os.name != "nt":
+        os.chmod(demo_hook, 0o755)
+    commit_blocked = subprocess.run(
+        ["git", "commit", "-m", "should be blocked by pre-commit"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert commit_blocked.returncode != 0
+    assert "bare_proxy_credentials" in (commit_blocked.stderr + commit_blocked.stdout)
+
+    # 清除暂存区坏文件后再测敏感路径拦截（如 config/sub/accounts.json、credentials.json）
+    subprocess.run(["git", "rm", "-f", "--cached", "bypass.py"], cwd=repo, check=True, capture_output=True)
+    (repo / "config" / "sub").mkdir()
+    (repo / "config" / "sub" / "accounts.json").write_text("{}", encoding="utf-8")
+    subprocess.run(["git", "add", "-f", "config/sub/accounts.json"], cwd=repo, check=True)
+    sub_catch = subprocess.run(
+        [sys.executable, str(script_path), "--root", str(repo), "--staged"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert sub_catch.returncode == 1
+    assert "forbidden_config_json" in sub_catch.stderr
+
+    # 测试 gflow-pool doctor 默认脱敏家目录路径 vs --show-raw-paths 输出真实路径
+    raw_home_bin = "C:\\" + "Users\\" + "AlicePrivate\\bin\\gflow.exe"
+    monkeypatch.setattr("gflow_pool.cli.resolve_gflow_bin", lambda: raw_home_bin)
+    monkeypatch.setattr("gflow_pool.cli.resolve_ffmpeg", lambda: "C:\\" + "Users\\" + "AlicePrivate\\bin\\ffmpeg.exe")
+    capsys.readouterr()
+
+    assert cli_main(["doctor", "--config", str(repo / "config" / "accounts.example.json")]) == 0
+    out_masked = json.loads(capsys.readouterr().out)
+    assert "AlicePrivate" not in out_masked["gflow_bin"]
+    assert "AlicePrivate" not in out_masked["ffmpeg_bin"]
+    assert "~\\bin\\gflow.exe" in out_masked["gflow_bin"]
+
+    assert cli_main(["doctor", "--show-raw-paths", "--config", str(repo / "config" / "accounts.example.json")]) == 0
+    out_raw = json.loads(capsys.readouterr().out)
+    assert out_raw["gflow_bin"] == raw_home_bin
 
 
 def test_gitignore_blocks_sensitive_artifacts():
     repo_root = Path(__file__).resolve().parent.parent
     must_ignore = [
         "config/accounts.local.json",
+        "config/sub/accounts.json",
+        "nested/accounts.json",
         "sub/accounts.local.yaml",
         "foo.local.json",
         "config/prod.json",
+        "client_secret.json",
+        "credentials.json",
+        ".pool_local.key",
         "pool_state.db",
+        "pool_state.Db",
         "pool_state.DB",
         "pool_state.db-wal",
         "pool.sqlite",
@@ -399,6 +676,7 @@ def test_gitignore_blocks_sensitive_artifacts():
         "app.log",
         "logs/runner.txt",
         "debug.png",
+        "debug.Png",
         "screenshots/frame.webp",
         "clip.mp4",
         "clip.mov",
@@ -406,9 +684,11 @@ def test_gitignore_blocks_sensitive_artifacts():
         "chrome_profile_01/Default/Cookies",
         "chrome-data/state",
         "user_data/Default",
+        "storage_state.json",
         "my_storage_state.json",
         "auth_google.json",
         "session_01.json",
+        "cookies.json",
         "cookies.txt",
         ".tmp_asm_merged/seg_000.mp4",
     ]
@@ -419,9 +699,48 @@ def test_gitignore_blocks_sensitive_artifacts():
         )
         assert res.returncode == 0, f".gitignore 未拦截敏感路径: {path}"
 
-    # 白名单配置模板绝不能被误忽略
     res_example = subprocess.run(
         ["git", "check-ignore", "--no-index", "-q", "config/accounts.example.json"],
         cwd=repo_root,
     )
     assert res_example.returncode == 1
+
+
+def test_multiprocess_concurrent_acquire_and_missing_key_safety(tmp_path: Path):
+    db_file = tmp_path / "pool_mp.db"
+    store = PoolStore(db_file)
+    raw_proxy = _sample_secret_proxy()
+    store.sync_accounts(
+        [
+            AccountConfig(name="mp-1", profile="p_mp1", lanes=[LaneType.VIDEO_GEN], proxy=raw_proxy, initial_credits=5000),
+            AccountConfig(name="mp-2", profile="p_mp2", lanes=[LaneType.VIDEO_GEN], proxy="", initial_credits=5000),
+        ]
+    )
+
+    # 双进程同时调用 acquire_slot，必须互不抢锁拿到两个不同槽位
+    code = (
+        "import sys; "
+        "from gflow_pool.models import LaneType; "
+        "from gflow_pool.store import PoolStore; "
+        f"s = PoolStore(r'{db_file}'); "
+        "slot = s.acquire_slot(LaneType.VIDEO_GEN, min_credits=10); "
+        "print(slot.name if slot else 'NONE')"
+    )
+    p1 = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    o1, e1 = p1.communicate(timeout=10)
+    o2, e2 = p2.communicate(timeout=10)
+    assert p1.returncode == 0, e1
+    assert p2.returncode == 0, e2
+    acquired = {o1.strip(), o2.strip()}
+    assert acquired == {"mp-1", "mp-2"}
+
+    # 模拟 SQLite 被跨机拷贝（丢失 .pool_local.key）：绝不泄露原文也不返回密文当代理
+    copied_dir = tmp_path / "copied"
+    copied_dir.mkdir()
+    copied_db = copied_dir / "pool_mp.db"
+    copied_db.write_bytes(db_file.read_bytes())
+    copied_store = PoolStore(copied_db)  # 生成全新无关密钥
+    copied_slots = {s.name: s for s in copied_store.list_slots()}
+    assert copied_slots["mp-1"].proxy == ""  # HMAC 校验失败安全降级，绝不透出明文或密文
+

@@ -117,6 +117,8 @@ class SubprocessGflowExecutor:
         env["GFLOW_CLI_PROFILE"] = slot.profile
         if slot.proxy:
             env["GFLOW_CLI_BROWSER_PROXY"] = slot.proxy
+        else:
+            env.pop("GFLOW_CLI_BROWSER_PROXY", None)
         if slot.agent_centric_allowed:
             env["GFLOW_CLI_AGENT_CENTRIC_COMPOSER"] = "1"
         else:
@@ -141,9 +143,9 @@ class SubprocessGflowExecutor:
             tail = _tail(f"{out_s}\n{err_s}".strip(), 300)
             raise SlotRateLimitError(
                 redact_secrets(f"账号 [{slot.name}] gflow CLI 执行超时 ({self.timeout_sec}s): {tail}")
-            ) from exc
+            ) from None
         except OSError as exc:
-            raise RuntimeError(redact_secrets(f"调用 gflow CLI 失败: {exc}")) from exc
+            raise RuntimeError(redact_secrets(f"调用 gflow CLI 失败: {exc}")) from None
 
         stdout = (proc.stdout or "").strip()
         stderr = (proc.stderr or "").strip()
@@ -174,7 +176,7 @@ class SubprocessGflowExecutor:
         try:
             return json.loads(stdout[j_start:])
         except json.JSONDecodeError as exc:
-            raise RuntimeError(redact_secrets(f"gflow 返回非法 JSON ({exc.msg}): {_tail(stdout, 300)}")) from exc
+            raise RuntimeError(redact_secrets(f"gflow 返回非法 JSON ({exc.msg}): {_tail(stdout, 300)}")) from None
 
     @staticmethod
     def _extract_files(data: dict) -> list[str]:

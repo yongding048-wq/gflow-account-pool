@@ -94,3 +94,42 @@ def test_assemble_clips_cleans_temp_dir_on_failure(tmp_path: Path, monkeypatch):
     # 异常中断后 .tmp_asm_* 临时目录必须被清理干净，且目标文件不被破坏
     assert list(tmp_path.glob(".tmp_asm_*")) == []
     assert out_target.read_bytes() == b"ORIGINAL_VALID_CONTENT"
+
+
+def test_editor_tools_redacts_before_truncate_concat_quote_and_timeout(tmp_path: Path, monkeypatch):
+    # 1. 验证 _escape_concat_path 转义路径中的单引号
+    quoted_path = tmp_path / "joe's_clip.mp4"
+    escaped = editor_tools._escape_concat_path(quoted_path)
+    assert "'\\''" in escaped
+
+    # 2. 验证 _run_ffmpeg 必须先全量脱敏再截取末尾 800 字符（构造超过 800 字符的错误输出，把敏感信息放在末尾 800 之内与跨越截断点位置）
+    secret_mid = "https://" + "u1:s3cr3tMidPass" + "@proxy.internal:8080"
+    secret_tail = "C:\\" + "Users\\" + "AlicePrivate\\video.mp4 " + ("Bearer " + "ya29." + "tailSecretToken999")
+    long_stderr = ("A" * 100) + secret_mid + ("B" * 900) + secret_tail
+
+    def fake_fail_run(*args, **kwargs):
+        assert kwargs.get("timeout") == 300
+        return subprocess.CompletedProcess(args=args[0], returncode=1, stdout="", stderr=long_stderr)
+
+    monkeypatch.setattr(subprocess, "run", fake_fail_run)
+    with pytest.raises(RuntimeError) as exc_info:
+        editor_tools._run_ffmpeg(["-i", "in.mp4", "out.mp4"])
+    msg = str(exc_info.value)
+    assert "s3cr3tMidPass" not in msg
+    assert "AlicePrivate" not in msg
+    assert "tailSecretToken999" not in msg
+
+    # 3. 验证超时时抛出脱敏 RuntimeError
+    def fake_timeout_run(*args, **kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=args[0],
+            timeout=10,
+            stderr=("err " + secret_tail).encode("utf-8"),
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_timeout_run)
+    with pytest.raises(RuntimeError) as to_exc:
+        editor_tools._run_ffmpeg(["-i", "in.mp4", "out.mp4"], timeout_sec=10)
+    assert "AlicePrivate" not in str(to_exc.value)
+    assert "tailSecretToken999" not in str(to_exc.value)
+    assert to_exc.value.__cause__ is None

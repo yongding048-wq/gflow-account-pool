@@ -8,7 +8,6 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 SAFE_EMAIL_DOMAINS = frozenset(
     {
@@ -20,16 +19,43 @@ SAFE_EMAIL_DOMAINS = frozenset(
     }
 )
 
-_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#\"'<>]+)@")
-_BARE_PROXY_CRED_RE = re.compile(r"^([^\s/@\"'<>:]+:[^\s/@\"'<>]+)@([^\s/@\"'<>]+)$")
+# 含账密 URL：不允许凭据段跨越空白、逗号、分号、引号与尖括号，从而支持密码中含 ? / # / @ 等字符且不跨逗号误伤
+_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/:?#,;\"'<>@=]+(?::[^\s,;\r\n\"'<>]+)?)@([A-Za-z0-9.\-\[\]:]+)"
+)
+_BARE_PROXY_CRED_RE = re.compile(
+    r"^([A-Za-z0-9._%+\-]+):([^\s@,;\"'<>]+)@([A-Za-z0-9.\-]+(?::\d{2,5})?|\[[0-9A-Fa-f:]+\](?::\d{2,5})?)$"
+)
+_TEXT_BARE_PROXY_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*/:])([A-Za-z0-9._%+\-]+):(?!//)([^\s/@,;\"'<>]+)@([A-Za-z0-9.\-]+:\d{2,5}|\[[0-9A-Fa-f:]+\]:\d{2,5})(?=$|[\s,;\"'<>)/])"
+)
 
 _QUOTED_HEADER_RE = re.compile(
-    r"(?i)(['\"]?(?:set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)['\"]?\s*[:=]\s*)(?:\"[^\"\r\n]*\"|'[^'\r\n]*')"
+    r"(?i)(['\"]?(?:set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)['\"]?\s*[:=]\s*)(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)')"
 )
 _LINE_HEADER_RE = re.compile(
-    r"(?i)\b(set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)\s*:\s*[^\r\n]+"
+    r"(?i)(?:(?<=^)|(?<=[\s,{\[;]))(set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)\s*([:=])\s*([^\r\n}\]]+)"
 )
-_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{6,}")
+_GOOGLE_COOKIE_KV_RE = re.compile(
+    r"(?i)\b(__Secure-(?:1|3)PSID(?:TS|CC)?|__Secure-(?:1|3)PAPISID|SAPISID|APISID|HSID|SSID|SIDCC)\s*=\s*([^\s;,'\"<>}{]+)"
+)
+_SENSITIVE_KV_FIELD_RE = re.compile(
+    r"(?i)(['\"]?(?:access_token|refresh_token|session_id|id_token|client_secret)['\"]?\s*[:=]\s*)(?:\"([^\"\r\n]*)\"|'([^'\r\n]*)'|([^\s,;}\]\r\n]+))"
+)
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+([A-Za-z0-9._~+/=-]{8,})")
+_BEARER_DOC_WORDS = frozenset(
+    {
+        "tokens",
+        "token",
+        "authentication",
+        "authorization",
+        "credentials",
+        "headers",
+        "header",
+        "scheme",
+        "schemes",
+    }
+)
 _TOKEN_PATTERNS = (
     re.compile(r"ya29\.[A-Za-z0-9._\-]{10,}"),
     re.compile(r"1//[A-Za-z0-9._\-]{10,}"),
@@ -44,20 +70,27 @@ _WIN_HOME_RE = re.compile(
 _MAC_HOME_RE = re.compile(r"(?<![A-Za-z0-9_:])/Users/(?![<*{(\[])[^/\s\"'<>:;()\[\]]+")
 _LINUX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_:])/home/(?![<*{(\[])[^/\s\"'<>:;()\[\]]+")
 
-_EMAIL_RE = re.compile(r"(?<![:/\w*])([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
+# 不使用 \w 负向后瞻，避免中文字符或冒号紧连邮箱时漏脱敏
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+\-*])([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})(?![A-Za-z0-9.\-])"
+)
 
 # 动态拼接高危隐私字段名，避免规则自身在源码中引入字面量
 _FORBIDDEN_PRIVATE_FIELD = "profile_" + "owner"
 
 _SCAN_HEADER_RE = re.compile(
-    r"(?i)(?:^|[\s\"'{\[,])(set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)\s*[:=]\s*(\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s,;}\]\r\n]+)"
+    r"(?i)(?:^|[\s\"'{\[,;])(set-cookie|cookie|authorization|proxy-authorization|x-auth-token|x-api-key)\s*[:=]\s*(\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\r\n,;}\]]+)"
 )
 
 _FORBIDDEN_PATH_GLOBS = (
     "**/accounts.local.*",
     "accounts.local.*",
+    "**/accounts.json",
+    "accounts.json",
     "**/*.local.json",
     "*.local.json",
+    "*secret*.json",
+    "credentials*.json",
     "*.db",
     "*.db-*",
     "*.sqlite",
@@ -68,13 +101,16 @@ _FORBIDDEN_PATH_GLOBS = (
     "*.log.*",
     ".env",
     ".env.*",
+    ".pool_local.key",
     "*.pem",
     "*.key",
     "*.p12",
     "*.pfx",
     "*storage_state*.json",
+    "storage_state*.json",
     "auth*.json",
     "session*.json",
+    "cookies*.json",
     "*cookies*",
     "*.png",
     "*.jpg",
@@ -114,8 +150,43 @@ class SecretFinding:
     detail: str
 
 
+def _is_false_positive_url_cred(userinfo: str) -> bool:
+    """区分真正的 ``user:pass`` 凭据与无账密 URL 的 ``host:port/path?k=email`` 结构。"""
+    if ":" not in userinfo:
+        return False
+    user_part, pass_part = userinfo.split(":", 1)
+    if re.match(r"^\d+(?:[/?#].*)$", pass_part):
+        if "." in user_part or user_part.lower() == "localhost" or "=" in pass_part:
+            return True
+    if "/" in pass_part and "=" in pass_part:
+        return True
+    return False
+
+
+def _is_placeholder_value(val: str) -> bool:
+    cleaned = val.strip().strip("\"'")
+    if not cleaned:
+        return True
+    upper = cleaned.upper()
+    if upper.startswith("[REDACTED") or (cleaned.startswith("<") and cleaned.endswith(">")):
+        return True
+    if cleaned in {"***", "***:***", "null", "None", "none"}:
+        return True
+    placeholder_prefixes = (
+        "YOUR_",
+        "EXAMPLE_",
+        "PLACEHOLDER",
+        "REPLACE_ME",
+        "DUMMY_",
+        "CHANGE_ME",
+    )
+    if any(upper.startswith(p) for p in placeholder_prefixes):
+        return True
+    return False
+
+
 def mask_proxy_url(proxy: str | None) -> str:
-    """对含账密的代理 URL 掩码为 ``scheme://***:***@host:port``，无账密地址原样保留。"""
+    """对含账密的代理 URL（支持密码内含 ``?/#/@``）掩码为 ``scheme://***:***@host:port``，无账密原样保留。"""
     if proxy is None:
         return ""
     raw = str(proxy).strip()
@@ -123,20 +194,16 @@ def mask_proxy_url(proxy: str | None) -> str:
         return ""
 
     if "://" in raw:
-        try:
-            parsed = urlsplit(raw)
-        except ValueError:
-            return _URL_USERINFO_RE.sub(r"\1***:***@", raw)
-
-        if "@" in parsed.netloc:
-            host_part = parsed.netloc.rsplit("@", 1)[-1]
-            masked_netloc = f"***:***@{host_part}"
-            return urlunsplit((parsed.scheme, masked_netloc, parsed.path, parsed.query, parsed.fragment))
+        scheme_part, rest = raw.split("://", 1)
+        if "@" in rest:
+            userinfo, host_and_tail = rest.rsplit("@", 1)
+            if not _is_false_positive_url_cred(userinfo):
+                return f"{scheme_part}://***:***@{host_and_tail}"
         return raw
 
     bare = _BARE_PROXY_CRED_RE.match(raw)
     if bare:
-        return f"***:***@{bare.group(2)}"
+        return f"***:***@{bare.group(3)}"
     return raw
 
 
@@ -151,18 +218,66 @@ def _redact_email_match(match: re.Match[str]) -> str:
     return "[REDACTED_EMAIL]"
 
 
+def _redact_url_match(match: re.Match[str]) -> str:
+    scheme_prefix, userinfo, host_part = match.group(1), match.group(2), match.group(3)
+    if userinfo in {"***:***", "***"} or _is_false_positive_url_cred(userinfo):
+        return match.group(0)
+    return f"{scheme_prefix}***:***@{host_part}"
+
+
 def redact_secrets(text: str | None) -> str:
-    """清洗报错或日志中的代理账密、Bearer/OAuth Token、Cookie/Authorization 头、真实邮箱与本地家目录路径。"""
+    """清洗日志/异常中的代理账密（含裸代理与特殊符号密码）、Cookie、JSON Token、真实邮箱与家目录路径。"""
     if text is None:
         return ""
     out = str(text)
     if not out:
         return ""
 
-    out = _URL_USERINFO_RE.sub(r"\1***:***@", out)
-    out = _QUOTED_HEADER_RE.sub(r'\1"[REDACTED]"', out)
-    out = _LINE_HEADER_RE.sub(r"\1: [REDACTED]", out)
-    out = _BEARER_RE.sub(r"\1 [REDACTED]", out)
+    out = _URL_USERINFO_RE.sub(_redact_url_match, out)
+    out = _TEXT_BARE_PROXY_RE.sub(r"***:***@\3", out)
+
+    def _sub_quoted_header(m: re.Match[str]) -> str:
+        val = m.group(2) if m.group(2) is not None else (m.group(3) or "")
+        if _is_placeholder_value(val):
+            return m.group(0)
+        return f'{m.group(1)}"[REDACTED]"'
+
+    out = _QUOTED_HEADER_RE.sub(_sub_quoted_header, out)
+
+    def _sub_line_header(m: re.Match[str]) -> str:
+        name, sep, val = m.group(1), m.group(2), m.group(3)
+        if _is_placeholder_value(val):
+            return m.group(0)
+        return f"{name}{sep} [REDACTED]" if sep == ":" else f"{name}=[REDACTED]"
+
+    out = _LINE_HEADER_RE.sub(_sub_line_header, out)
+
+    def _sub_google_cookie(m: re.Match[str]) -> str:
+        if _is_placeholder_value(m.group(2)):
+            return m.group(0)
+        return f"{m.group(1)}=[REDACTED_COOKIE]"
+
+    out = _GOOGLE_COOKIE_KV_RE.sub(_sub_google_cookie, out)
+
+    def _sub_sensitive_kv(m: re.Match[str]) -> str:
+        prefix = m.group(1)
+        quoted_dbl, quoted_sgl, bare_val = m.group(2), m.group(3), m.group(4)
+        val = quoted_dbl if quoted_dbl is not None else (quoted_sgl if quoted_sgl is not None else (bare_val or ""))
+        if _is_placeholder_value(val):
+            return m.group(0)
+        if quoted_dbl is not None or quoted_sgl is not None:
+            return f'{prefix}"[REDACTED]"'
+        return f"{prefix}[REDACTED]"
+
+    out = _SENSITIVE_KV_FIELD_RE.sub(_sub_sensitive_kv, out)
+
+    def _sub_bearer(m: re.Match[str]) -> str:
+        val = m.group(2)
+        if _is_placeholder_value(val) or val.lower() in _BEARER_DOC_WORDS:
+            return m.group(0)
+        return f"{m.group(1)} [REDACTED]"
+
+    out = _BEARER_RE.sub(_sub_bearer, out)
     for pat in _TOKEN_PATTERNS:
         out = pat.sub("[REDACTED_TOKEN]", out)
 
@@ -195,8 +310,8 @@ def _is_forbidden_path(rel_posix: str) -> str | None:
     parts = low.split("/")
     filename = parts[-1]
 
-    # config/*.json 仅允许 config/accounts.example.json
-    if len(parts) == 2 and parts[0] == "config" and filename.endswith(".json"):
+    # config/**/*.json 仅允许白名单 config/accounts.example.json
+    if parts[0] == "config" and filename.endswith(".json"):
         return "forbidden_config_json"
 
     for seg in parts[:-1]:
@@ -211,16 +326,41 @@ def _is_forbidden_path(rel_posix: str) -> str | None:
     return None
 
 
-def _is_placeholder_value(val: str) -> bool:
-    cleaned = val.strip().strip("\"'")
-    if not cleaned:
-        return True
-    upper = cleaned.upper()
-    if upper.startswith("[REDACTED") or (cleaned.startswith("<") and cleaned.endswith(">")):
-        return True
-    if cleaned in {"***", "***:***", "null", "None", "none"}:
-        return True
-    return False
+def _decode_text_bytes(raw: bytes) -> str | None:
+    """支持 UTF-8 与 UTF-16LE/BE（含无 BOM 双字节分布探测），真二进制返回 ``None``。"""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xff\xfe"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+
+    if b"\x00" in raw:
+        sample = raw[:4096]
+        if len(sample) >= 4:
+            even = sample[0::2]
+            odd = sample[1::2]
+            even_zeros = even.count(0) / len(even)
+            odd_zeros = odd.count(0) / len(odd)
+            if odd_zeros >= 0.25 and even_zeros <= 0.05:
+                try:
+                    decoded = raw.decode("utf-16-le")
+                    if "\ufffd" not in decoded[:200]:
+                        return decoded
+                except UnicodeDecodeError:
+                    pass
+            if even_zeros >= 0.25 and odd_zeros <= 0.05:
+                try:
+                    decoded = raw.decode("utf-16-be")
+                    if "\ufffd" not in decoded[:200]:
+                        return decoded
+                except UnicodeDecodeError:
+                    pass
+        return None
+
+    return raw.decode("utf-8", errors="replace")
 
 
 def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
@@ -231,12 +371,26 @@ def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
             userinfo = m.group(2)
             if userinfo in {"***:***", "***"} or ("<" in userinfo and ">" in userinfo):
                 continue
+            if _is_false_positive_url_cred(userinfo):
+                continue
             findings.append(
                 SecretFinding(
                     path=rel_posix,
                     line=lineno,
                     rule="proxy_credentials",
                     detail=f"检测到含明文账密的 URL: {mask_proxy_url(m.group(0))}",
+                )
+            )
+
+        for m in _TEXT_BARE_PROXY_RE.finditer(line):
+            if "<" in m.group(0) and ">" in m.group(0):
+                continue
+            findings.append(
+                SecretFinding(
+                    path=rel_posix,
+                    line=lineno,
+                    rule="bare_proxy_credentials",
+                    detail=f"检测到未脱敏裸代理口令: ***:***@{m.group(3)}",
                 )
             )
 
@@ -253,9 +407,34 @@ def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
                 )
             )
 
+        for m in _GOOGLE_COOKIE_KV_RE.finditer(line):
+            if _is_placeholder_value(m.group(2)):
+                continue
+            findings.append(
+                SecretFinding(
+                    path=rel_posix,
+                    line=lineno,
+                    rule="google_cookie_secret",
+                    detail=f"检测到原生 Google Cookie 凭证 {m.group(1)}",
+                )
+            )
+
+        for m in _SENSITIVE_KV_FIELD_RE.finditer(line):
+            val = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+            if _is_placeholder_value(val):
+                continue
+            findings.append(
+                SecretFinding(
+                    path=rel_posix,
+                    line=lineno,
+                    rule="sensitive_token_field",
+                    detail="检测到未脱敏 Token / Session 配置字段",
+                )
+            )
+
         for m in _BEARER_RE.finditer(line):
-            token_val = m.group(0).split(None, 1)[1]
-            if _is_placeholder_value(token_val):
+            val = m.group(2)
+            if _is_placeholder_value(val) or val.lower() in _BEARER_DOC_WORDS:
                 continue
             findings.append(
                 SecretFinding(
@@ -304,7 +483,7 @@ def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
                 )
             )
 
-        if _FORBIDDEN_PRIVATE_FIELD in line:
+        if _FORBIDDEN_PRIVATE_FIELD in line.lower():
             findings.append(
                 SecretFinding(
                     path=rel_posix,
@@ -314,6 +493,26 @@ def scan_text_content(rel_posix: str, content: str) -> list[SecretFinding]:
                 )
             )
 
+    return findings
+
+
+def scan_file_bytes(rel_posix: str, raw: bytes) -> list[SecretFinding]:
+    """检查路径黑名单并解码 UTF-8/UTF-16 字节内容执行敏感词扫描。"""
+    findings: list[SecretFinding] = []
+    bad_path_rule = _is_forbidden_path(rel_posix)
+    if bad_path_rule:
+        findings.append(
+            SecretFinding(
+                path=rel_posix,
+                line=0,
+                rule=bad_path_rule,
+                detail=f"禁止跟踪或提交的敏感/本地文件路径: {rel_posix}",
+            )
+        )
+    text = _decode_text_bytes(raw)
+    if text is None:
+        return findings
+    findings.extend(scan_text_content(rel_posix, text))
     return findings
 
 
@@ -341,34 +540,38 @@ def _git_show_blob(repo_root: Path, rel_posix: str) -> bytes | None:
     return proc.stdout
 
 
-def _scan_bytes(rel_posix: str, raw: bytes) -> list[SecretFinding]:
-    findings: list[SecretFinding] = []
-    bad_path_rule = _is_forbidden_path(rel_posix)
-    if bad_path_rule:
-        findings.append(
-            SecretFinding(
-                path=rel_posix,
-                line=0,
-                rule=bad_path_rule,
-                detail=f"禁止跟踪或提交的敏感/本地文件路径: {rel_posix}",
-            )
-        )
-    # 二进制文件跳过文本正则扫描，防止编码噪声误报
-    if b"\x00" in raw[:4096]:
-        return findings
-    text = raw.decode("utf-8", errors="replace")
-    findings.extend(scan_text_content(rel_posix, text))
-    return findings
-
-
 def scan_repo_secrets(
     repo_root: str | Path,
     explicit_files: list[str] | None = None,
+    staged_only: bool = False,
 ) -> tuple[int, list[SecretFinding]]:
-    """扫描 Git 已跟踪文件与暂存区内容（或显式文件列表）中的敏感信息泄露风险。"""
+    """扫描 Git 已跟踪文件与暂存区（优先读取 Git 暂存索引对象 ``git show :<rel>`` 防工作区回改绕过）。"""
     root = Path(repo_root).resolve()
+    has_git = (root / ".git").exists()
+    staged_list = _git_null_list(root, ["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"]) if has_git else []
+    staged_set = set(staged_list)
     findings: list[SecretFinding] = []
     scanned = 0
+
+    if staged_only:
+        targets = sorted(staged_set)
+        if explicit_files is not None:
+            wanted = set()
+            for item in explicit_files:
+                p = Path(item)
+                abs_p = p if p.is_absolute() else (root / p)
+                try:
+                    wanted.add(abs_p.resolve().relative_to(root).as_posix())
+                except ValueError:
+                    wanted.add(p.as_posix().lstrip("./"))
+            targets = [t for t in targets if t in wanted]
+
+        for rel in targets:
+            blob = _git_show_blob(root, rel)
+            if blob is not None:
+                scanned += 1
+                findings.extend(scan_file_bytes(rel, blob))
+        return scanned, findings
 
     if explicit_files is not None:
         for item in explicit_files:
@@ -377,34 +580,40 @@ def scan_repo_secrets(
             try:
                 rel = abs_p.resolve().relative_to(root).as_posix()
             except ValueError:
-                rel = p.as_posix()
-            if not abs_p.is_file():
-                continue
-            scanned += 1
-            findings.extend(_scan_bytes(rel, abs_p.read_bytes()))
+                rel = p.as_posix().lstrip("./")
+
+            staged_blob: bytes | None = None
+            if has_git and rel in staged_set:
+                staged_blob = _git_show_blob(root, rel)
+                if staged_blob is not None:
+                    scanned += 1
+                    findings.extend(scan_file_bytes(rel, staged_blob))
+
+            if abs_p.is_file():
+                disk_bytes = abs_p.read_bytes()
+                if staged_blob is None or disk_bytes != staged_blob:
+                    scanned += 1
+                    findings.extend(scan_file_bytes(rel, disk_bytes))
         return scanned, findings
 
-    tracked = _git_null_list(root, ["ls-files", "-z"])
-    staged = _git_null_list(root, ["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"])
-    staged_set = set(staged)
+    tracked = _git_null_list(root, ["ls-files", "-z"]) if has_git else []
     all_paths = sorted(set(tracked) | staged_set)
-
-    if not all_paths and not (root / ".git").exists():
+    if not all_paths and not has_git:
         raise RuntimeError(f"目标目录不是 Git 仓库且未指定扫描文件: {root}")
 
     for rel in all_paths:
-        staged_blob: bytes | None = None
+        staged_blob = None
         if rel in staged_set:
             staged_blob = _git_show_blob(root, rel)
             if staged_blob is not None:
                 scanned += 1
-                findings.extend(_scan_bytes(rel, staged_blob))
+                findings.extend(scan_file_bytes(rel, staged_blob))
 
         disk_file = root / rel
         if disk_file.is_file():
             disk_bytes = disk_file.read_bytes()
             if staged_blob is None or disk_bytes != staged_blob:
                 scanned += 1
-                findings.extend(_scan_bytes(rel, disk_bytes))
+                findings.extend(scan_file_bytes(rel, disk_bytes))
 
     return scanned, findings
